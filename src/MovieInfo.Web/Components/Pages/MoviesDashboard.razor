@@ -1,0 +1,362 @@
+@page "/"
+@page "/movies"
+@implements IDisposable
+@inject MovieQueryService MovieQueries
+@inject IBackgroundJobQueue JobQueue
+@inject IJobProgressNotifier ProgressNotifier
+@inject NavigationManager Nav
+
+<PageTitle>Movies Dashboard — MovieInfo</PageTitle>
+
+<div class="page-header">
+    <div>
+        <h1>Movies Dashboard</h1>
+        <p class="subtitle-muted">Inspect tracks, check subtitle &amp; poster coverage, sync timing, and package clean MKVs.</p>
+    </div>
+    <button class="btn btn-primary" disabled="@_isScanning" @onclick="StartLibraryScanAsync">
+        @if (_isScanning)
+        {
+            <span>Scanning Library...</span>
+        }
+        else
+        {
+            <span>&#8635; Scan Library</span>
+        }
+    </button>
+</div>
+
+<!-- Summary Strip -->
+<div class="summary-strip">
+    <div class="stat-card">
+        <span class="stat-label">Total Movies</span>
+        <span class="stat-value accent">@_summary.TotalMovies</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Complete</span>
+        <span class="stat-value success">@_summary.CompleteCount</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Missing Subtitles</span>
+        <span class="stat-value @(_summary.MissingSubtitlesCount > 0 ? "danger" : "success")">@_summary.MissingSubtitlesCount</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Missing Posters</span>
+        <span class="stat-value @(_summary.MissingPostersCount > 0 ? "warning" : "success")">@_summary.MissingPostersCount</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Needs Muxing</span>
+        <span class="stat-value @(_summary.NeedsMuxingCount > 0 ? "warning" : "success")">@_summary.NeedsMuxingCount</span>
+    </div>
+</div>
+
+<!-- Toolbar -->
+<div class="toolbar">
+    <div class="toolbar-group">
+        <input class="input input-search"
+               type="search"
+               placeholder="Search title, year, or filename..."
+               value="@_search"
+               @oninput="OnSearchInputAsync" />
+
+        <select class="select" value="@_sort" @onchange="OnSortChangedAsync">
+            <option value="@MovieSortOption.TitleAsc">Sort: Title (A–Z)</option>
+            <option value="@MovieSortOption.TitleDesc">Sort: Title (Z–A)</option>
+            <option value="@MovieSortOption.YearDesc">Sort: Year (Newest)</option>
+            <option value="@MovieSortOption.YearAsc">Sort: Year (Oldest)</option>
+            <option value="@MovieSortOption.RecentlyAdded">Sort: Recently Added</option>
+            <option value="@MovieSortOption.FileSizeDesc">Sort: Largest File</option>
+        </select>
+    </div>
+
+    <div class="filter-pills">
+        <button class="pill-btn @(_filter == MovieFilterType.All ? "active" : "")"
+                @onclick="() => SetFilterAsync(MovieFilterType.All)">
+            All (@_summary.TotalMovies)
+        </button>
+        <button class="pill-btn @(_filter == MovieFilterType.MissingSubtitles ? "active" : "")"
+                @onclick="() => SetFilterAsync(MovieFilterType.MissingSubtitles)">
+            Missing Subtitles (@_summary.MissingSubtitlesCount)
+        </button>
+        <button class="pill-btn @(_filter == MovieFilterType.MissingPoster ? "active" : "")"
+                @onclick="() => SetFilterAsync(MovieFilterType.MissingPoster)">
+            Missing Poster (@_summary.MissingPostersCount)
+        </button>
+        <button class="pill-btn @(_filter == MovieFilterType.NeedsMuxing ? "active" : "")"
+                @onclick="() => SetFilterAsync(MovieFilterType.NeedsMuxing)">
+            Needs Muxing (@_summary.NeedsMuxingCount)
+        </button>
+        <button class="pill-btn @(_filter == MovieFilterType.Complete ? "active" : "")"
+                @onclick="() => SetFilterAsync(MovieFilterType.Complete)">
+            Complete (@_summary.CompleteCount)
+        </button>
+    </div>
+</div>
+
+@if (_loading)
+{
+    <div class="empty-state">
+        <h2>Loading library...</h2>
+    </div>
+}
+else if (_movies.Count == 0)
+{
+    <div class="empty-state">
+        @if (_summary.TotalMovies == 0)
+        {
+            <h2>No movies scanned yet</h2>
+            <p>Add your movie folder(s) on the Settings page, then click <strong>Scan Library</strong> to index your collection.</p>
+            <div style="display:flex; justify-content:center; gap:0.65rem; margin-top:1rem;">
+                <a class="btn btn-primary" href="/settings">Open Settings</a>
+                <button class="btn btn-secondary" @onclick="StartLibraryScanAsync">Scan Library Now</button>
+            </div>
+        }
+        else
+        {
+            <h2>No movies match the current filter</h2>
+            <p>Try clearing your search query or switching to the <strong>All</strong> filter.</p>
+            <button class="btn btn-secondary" style="margin-top:0.75rem;" @onclick="ResetFiltersAsync">Reset Filters</button>
+        }
+    </div>
+}
+else
+{
+    <div class="movies-grid">
+        @foreach (var movie in _movies)
+        {
+            var isComplete = movie.IsComplete(_requiredCodes);
+            var audioLangs = movie.AudioTracks
+                .Select(a => a.LanguageCode.ToUpperInvariant())
+                .Distinct()
+                .Take(4)
+                .ToList();
+
+            <div class="movie-card" @onclick="() => OpenMovie(movie.Id)">
+                <div class="poster-frame">
+                    @if (movie.HasAnyPoster)
+                    {
+                        var cacheBust = movie.PosterUpdatedAtUtc?.Ticks ?? movie.LastScannedAtUtc.Ticks;
+                        <img src="/api/posters/@movie.Id?v=@cacheBust" alt="@movie.Title" loading="lazy" />
+                    }
+                    else
+                    {
+                        <div class="poster-placeholder">
+                            <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                                <rect x="2" y="4" width="20" height="16" rx="2" />
+                                <path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5" />
+                            </svg>
+                            <div class="poster-placeholder-title">@movie.Title</div>
+                        </div>
+                    }
+
+                    @if (isComplete)
+                    {
+                        <span class="card-complete-dot">&#10003; Complete</span>
+                    }
+
+                    <span class="poster-badge @GetPosterBadgeClass(movie.PosterStatus)">
+                        @GetPosterBadgeLabel(movie.PosterStatus)
+                    </span>
+                </div>
+
+                <div class="movie-card-body">
+                    <div class="movie-card-title" title="@movie.Title">
+                        @movie.Title
+                        @if (movie.Year is not null)
+                        {
+                            <span style="color: var(--text-muted); font-weight: 500;">(@movie.Year)</span>
+                        }
+                    </div>
+
+                    <div class="movie-card-meta">
+                        <span>@movie.Container.ToUpperInvariant()</span>
+                        <span>&middot;</span>
+                        <span>@FormatHelper.FormatFileSize(movie.FileSizeBytes)</span>
+                        @if (!string.IsNullOrWhiteSpace(movie.ResolutionLabel))
+                        {
+                            <span>&middot;</span>
+                            <span>@movie.ResolutionLabel</span>
+                        }
+                    </div>
+
+                    <!-- Poster status pill -->
+                    <div class="tag-row">
+                        <span class="tag-label">IMG</span>
+                        @if (movie.PosterStatus == PosterStatus.Embedded)
+                        {
+                            <span class="tag tag-ok" title="Poster is embedded inside the MKV file">Embedded</span>
+                        }
+                        else if (movie.PosterStatus == PosterStatus.TmdbCached)
+                        {
+                            <span class="tag tag-info" title="Fetched from TMDB (not yet embedded in MKV)">TMDB · Pending</span>
+                        }
+                        else
+                        {
+                            <span class="tag tag-missing" title="No embedded or TMDB poster">Missing</span>
+                        }
+                    </div>
+
+                    <!-- Audio track pills -->
+                    <div class="tag-row">
+                        <span class="tag-label">AUD</span>
+                        @if (audioLangs.Count > 0)
+                        {
+                            @foreach (var aud in audioLangs)
+                            {
+                                <span class="tag tag-neutral">@aud</span>
+                            }
+                        }
+                        else
+                        {
+                            <span class="tag tag-neutral">—</span>
+                        }
+                    </div>
+
+                    <!-- Required Subtitle status pills -->
+                    <div class="tag-row">
+                        <span class="tag-label">SUB</span>
+                        @foreach (var req in _requiredLanguages)
+                        {
+                            var embedded = movie.SubtitleTracks.Any(s =>
+                                s.SourceType == SubtitleSourceType.Embedded &&
+                                string.Equals(s.LanguageCode, req.Code, StringComparison.OrdinalIgnoreCase));
+                            var external = movie.SubtitleTracks.Any(s =>
+                                s.SourceType != SubtitleSourceType.Embedded &&
+                                string.Equals(s.LanguageCode, req.Code, StringComparison.OrdinalIgnoreCase));
+
+                            if (embedded)
+                            {
+                                <span class="tag tag-ok" title="@req.Name (Embedded)">@req.Code.ToUpperInvariant()</span>
+                            }
+                            else if (external)
+                            {
+                                <span class="tag tag-ext" title="@req.Name (External .srt — needs mux)">@req.Code.ToUpperInvariant()*</span>
+                            }
+                            else
+                            {
+                                <span class="tag tag-missing" title="@req.Name (Missing)">@req.Code.ToUpperInvariant()</span>
+                            }
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private List<Movie> _movies = [];
+    private List<RequiredLanguage> _requiredLanguages = [];
+    private List<string> _requiredCodes = [];
+    private DashboardSummary _summary = new(0, 0, 0, 0, 0);
+
+    private string _search = string.Empty;
+    private MovieFilterType _filter = MovieFilterType.All;
+    private MovieSortOption _sort = MovieSortOption.TitleAsc;
+    private bool _loading = true;
+    private bool _isScanning;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _isScanning = JobQueue.HasActiveJob(BackgroundJobType.LibraryScan);
+        ProgressNotifier.OnProgress += HandleJobProgress;
+        await LoadDashboardAsync();
+    }
+
+    private async Task LoadDashboardAsync()
+    {
+        _loading = true;
+        var (movies, summary, reqLangs) = await MovieQueries.GetDashboardDataAsync(_search, _filter, _sort);
+        _movies = movies;
+        _summary = summary;
+        _requiredLanguages = reqLangs;
+        _requiredCodes = reqLangs.Select(l => l.Code).ToList();
+        _loading = false;
+    }
+
+    private async Task StartLibraryScanAsync()
+    {
+        if (_isScanning) return;
+        _isScanning = true;
+        await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.LibraryScan,
+            "Library Scan"));
+    }
+
+    private void HandleJobProgress(JobProgressUpdate update)
+    {
+        if (update.JobType == BackgroundJobType.LibraryScan)
+        {
+            _isScanning = update.Status is BackgroundJobStatus.Queued or BackgroundJobStatus.Running;
+            if (update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+            {
+                _ = InvokeAsync(async () =>
+                {
+                    await LoadDashboardAsync();
+                    StateHasChanged();
+                });
+            }
+            else
+            {
+                _ = InvokeAsync(StateHasChanged);
+            }
+        }
+        else if (update.Status == BackgroundJobStatus.Completed)
+        {
+            _ = InvokeAsync(async () =>
+            {
+                await LoadDashboardAsync();
+                StateHasChanged();
+            });
+        }
+    }
+
+    private async Task OnSearchInputAsync(ChangeEventArgs e)
+    {
+        _search = e.Value?.ToString() ?? string.Empty;
+        await LoadDashboardAsync();
+    }
+
+    private async Task OnSortChangedAsync(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<MovieSortOption>(e.Value?.ToString(), out var parsed))
+        {
+            _sort = parsed;
+            await LoadDashboardAsync();
+        }
+    }
+
+    private async Task SetFilterAsync(MovieFilterType filter)
+    {
+        _filter = filter;
+        await LoadDashboardAsync();
+    }
+
+    private async Task ResetFiltersAsync()
+    {
+        _search = string.Empty;
+        _filter = MovieFilterType.All;
+        await LoadDashboardAsync();
+    }
+
+    private void OpenMovie(int movieId) => Nav.NavigateTo($"/movies/{movieId}");
+
+    private static string GetPosterBadgeClass(PosterStatus status) => status switch
+    {
+        PosterStatus.Embedded => "embedded",
+        PosterStatus.TmdbCached => "tmdb",
+        _ => "none"
+    };
+
+    private static string GetPosterBadgeLabel(PosterStatus status) => status switch
+    {
+        PosterStatus.Embedded => "Embedded",
+        PosterStatus.TmdbCached => "TMDB Fetch",
+        _ => "No Poster"
+    };
+
+    public void Dispose()
+    {
+        ProgressNotifier.OnProgress -= HandleJobProgress;
+    }
+}

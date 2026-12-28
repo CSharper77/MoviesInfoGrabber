@@ -1,0 +1,63 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using MovieInfo.Core.Interfaces;
+using MovieInfo.Infrastructure.Clients;
+using MovieInfo.Infrastructure.Data;
+using MovieInfo.Infrastructure.External;
+using MovieInfo.Infrastructure.Providers;
+using MovieInfo.Infrastructure.Services;
+
+namespace MovieInfo.Infrastructure;
+
+public static class DependencyInjection
+{
+    public static IServiceCollection AddMovieInfoInfrastructure(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        var dataPaths = new AppDataPaths(configuration);
+        services.AddSingleton(dataPaths);
+
+        var connectionString = configuration.GetConnectionString("DefaultConnection");
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            var dbPath = Path.Combine(dataPaths.DataDirectory, "movieinfo.db");
+            connectionString = $"Data Source={dbPath}";
+        }
+
+        services.AddDbContextFactory<MovieInfoDbContext>(options =>
+            options.UseSqlite(connectionString));
+
+        services.AddHttpClient();
+        services.AddSingleton<DatabaseInitializer>();
+        services.AddSingleton<ISubtitleEncodingConverter, SubtitleEncodingService>();
+        services.AddSingleton<IMediaStreamRegistry, MediaStreamRegistry>();
+
+        services.AddScoped<ISettingsService, SettingsService>();
+        services.AddScoped<IMediaInspector, FfmpegMediaInspector>();
+        services.AddScoped<ITmdbClient, TmdbClient>();
+        services.AddScoped<ILibraryScanner, LibraryScannerService>();
+
+        // Subtitle providers
+        services.AddScoped<ISubtitleProvider, OpenSubtitlesProvider>();
+        services.AddScoped<ISubtitleProvider, SubDlProvider>();
+        services.AddScoped<ISubtitleProvider, SubSourceProvider>();
+        services.AddScoped<ISubtitleWorkflowService, SubtitleWorkflowService>();
+
+        // Sync engines
+        services.AddScoped<ISubtitleSyncEngine, AlassSyncEngine>();
+        services.AddScoped<ISubtitleSyncEngine, FfsubsyncEngine>();
+        services.AddScoped<ISubtitleSyncCoordinator, SubtitleSyncCoordinator>();
+
+        // MKV Muxer
+        services.AddScoped<IMkvMuxer, MkvMergeMuxer>();
+
+        // Background channel queue + hosted worker
+        services.AddSingleton<BackgroundJobQueue>();
+        services.AddSingleton<IBackgroundJobQueue>(sp => sp.GetRequiredService<BackgroundJobQueue>());
+        services.AddHostedService<BackgroundJobWorker>();
+
+        return services;
+    }
+}

@@ -1,0 +1,313 @@
+using Microsoft.EntityFrameworkCore;
+using MovieInfo.Core.Interfaces;
+using MovieInfo.Core.Models;
+using MovieInfo.Core.Utilities;
+using MovieInfo.Infrastructure.Data;
+
+namespace MovieInfo.Infrastructure.Services;
+
+public class SettingsService(IDbContextFactory<MovieInfoDbContext> dbFactory) : ISettingsService
+{
+    private static readonly HashSet<string> SupportedVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mkv", ".mp4", ".avi"
+    };
+
+    public async Task<AppSettings> GetAppSettingsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var settings = await db.AppSettings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == 1, cancellationToken);
+        return settings ?? new AppSettings();
+    }
+
+    public async Task SaveAppSettingsAsync(AppSettings settings, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var existing = await db.AppSettings.FirstOrDefaultAsync(x => x.Id == 1, cancellationToken);
+        settings.Id = 1;
+        settings.UpdatedAtUtc = DateTime.UtcNow;
+
+        if (existing is null)
+        {
+            db.AppSettings.Add(settings);
+        }
+        else
+        {
+            existing.IgnoredFoldersCsv = settings.IgnoredFoldersCsv.Trim();
+            existing.MinimumFileSizeMb = Math.Max(0, settings.MinimumFileSizeMb);
+            existing.TmdbEnabled = settings.TmdbEnabled;
+            existing.TmdbReadAccessToken = settings.TmdbReadAccessToken.Trim();
+            existing.DefaultSubtitleLanguageCode = LanguageCodes.NormalizeToIso1(settings.DefaultSubtitleLanguageCode);
+            existing.AutoConvertEncodingToUtf8 = settings.AutoConvertEncodingToUtf8;
+            existing.DefaultSyncEngine = settings.DefaultSyncEngine;
+            existing.KeepOriginalBackup = settings.KeepOriginalBackup;
+            existing.DeleteLooseSrtAfterMux = settings.DeleteLooseSrtAfterMux;
+            existing.FfmpegPath = string.IsNullOrWhiteSpace(settings.FfmpegPath) ? "ffmpeg" : settings.FfmpegPath.Trim();
+            existing.FfprobePath = string.IsNullOrWhiteSpace(settings.FfprobePath) ? "ffprobe" : settings.FfprobePath.Trim();
+            existing.MkvMergePath = string.IsNullOrWhiteSpace(settings.MkvMergePath) ? "mkvmerge" : settings.MkvMergePath.Trim();
+            existing.AlassPath = string.IsNullOrWhiteSpace(settings.AlassPath) ? "alass" : settings.AlassPath.Trim();
+            existing.FfsubsyncPath = string.IsNullOrWhiteSpace(settings.FfsubsyncPath) ? "ffsubsync" : settings.FfsubsyncPath.Trim();
+            existing.UpdatedAtUtc = DateTime.UtcNow;
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task<List<MediaLibraryPath>> GetLibraryPathsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.MediaLibraryPaths
+            .AsNoTracking()
+            .OrderBy(p => p.Id)
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task<MediaLibraryPath> AddOrUpdateLibraryPathAsync(MediaLibraryPath path, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var normalizedPath = path.Path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrWhiteSpace(normalizedPath))
+            throw new ArgumentException("Library folder path cannot be empty.");
+
+        // Preserve root paths like "/" or "C:\"
+        if (path.Path.Trim() is "/" or @"\")
+            normalizedPath = path.Path.Trim();
+        else if (normalizedPath.Length == 2 && normalizedPath[1] == ':')
+            normalizedPath += Path.DirectorySeparatorChar;
+
+        if (path.Id == 0)
+        {
+            var duplicate = await db.MediaLibraryPaths.FirstOrDefaultAsync(x => x.Path == normalizedPath, cancellationToken);
+            if (duplicate is not null)
+                throw new InvalidOperationException($"Path '{normalizedPath}' is already configured.");
+
+            var entity = new MediaLibraryPath
+            {
+                Path = normalizedPath,
+                Label = string.IsNullOrWhiteSpace(path.Label) ? Path.GetFileName(normalizedPath) is { Length: > 0 } n ? n : normalizedPath : path.Label.Trim(),
+                RecursiveScan = path.RecursiveScan,
+                Enabled = path.Enabled,
+                CreatedAtUtc = DateTime.UtcNow
+            };
+            db.MediaLibraryPaths.Add(entity);
+            await db.SaveChangesAsync(cancellationToken);
+            return entity;
+        }
+        else
+        {
+            var existing = await db.MediaLibraryPaths.FirstOrDefaultAsync(x => x.Id == path.Id, cancellationToken)
+                           ?? throw new InvalidOperationException("Library path not found.");
+            existing.Path = normalizedPath;
+            existing.Label = string.IsNullOrWhiteSpace(path.Label) ? normalizedPath : path.Label.Trim();
+            existing.RecursiveScan = path.RecursiveScan;
+            existing.Enabled = path.Enabled;
+            await db.SaveChangesAsync(cancellationToken);
+            return existing;
+        }
+    }
+
+    public async Task DeleteLibraryPathAsync(int id, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var entity = await db.MediaLibraryPaths.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
+        if (entity is not null)
+        {
+            db.MediaLibraryPaths.Remove(entity);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    public async Task<PathTestResult> TestLibraryPathAsync(string folderPath, bool recursive, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath))
+            return new PathTestResult(false, false, false, 0, "Please enter a folder path.");
+
+        var trimmed = folderPath.Trim();
+        if (!Directory.Exists(trimmed))
+            return new PathTestResult(false, false, false, 0, $"Directory does not exist: {trimmed}");
+
+        var settings = await GetAppSettingsAsync(cancellationToken);
+        var ignoredFolders = settings.GetIgnoredFolderList().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var minBytes = (long)settings.MinimumFileSizeMb * 1024L * 1024L;
+
+        bool canRead = false;
+        bool canWrite = false;
+        int videoCount = 0;
+        var issues = new List<string>();
+
+        // Test Read + Count Video Files
+        try
+        {
+            videoCount = CountVideoFilesSafe(trimmed, recursive, ignoredFolders, minBytes, cancellationToken);
+            canRead = true;
+        }
+        catch (Exception ex)
+        {
+            issues.Add($"Read failed: {ex.Message}");
+        }
+
+        // Test Write permissions via temporary probe file
+        var probeFile = Path.Combine(trimmed, $".movieinfo_write_probe_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await File.WriteAllTextAsync(probeFile, "ok", cancellationToken);
+            File.Delete(probeFile);
+            canWrite = true;
+        }
+        catch (Exception ex)
+        {
+            issues.Add($"Write permission denied: {ex.Message}");
+            try
+            {
+                if (File.Exists(probeFile)) File.Delete(probeFile);
+            }
+            catch
+            {
+                // ignore cleanup failure
+            }
+        }
+
+        if (canRead && canWrite)
+        {
+            return new PathTestResult(
+                true, true, true, videoCount,
+                $"Folder accessible (Read + Write OK). Found {videoCount} video file{(videoCount == 1 ? "" : "s")} matching rules.");
+        }
+
+        return new PathTestResult(true, canRead, canWrite, videoCount, string.Join(" | ", issues));
+    }
+
+    private static int CountVideoFilesSafe(
+        string rootDir,
+        bool recursive,
+        HashSet<string> ignoredFolders,
+        long minBytes,
+        CancellationToken ct)
+    {
+        var count = 0;
+        var stack = new Stack<string>();
+        stack.Push(rootDir);
+
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var current = stack.Pop();
+
+            foreach (var file in Directory.EnumerateFiles(current))
+            {
+                var ext = Path.GetExtension(file);
+                if (!SupportedVideoExtensions.Contains(ext))
+                    continue;
+
+                try
+                {
+                    var fi = new FileInfo(file);
+                    if (fi.Length >= minBytes)
+                        count++;
+                }
+                catch
+                {
+                    // skip inaccessible file
+                }
+            }
+
+            if (!recursive)
+                continue;
+
+            foreach (var subDir in Directory.EnumerateDirectories(current))
+            {
+                var dirName = Path.GetFileName(subDir);
+                if (ignoredFolders.Contains(dirName))
+                    continue;
+
+                stack.Push(subDir);
+            }
+        }
+
+        return count;
+    }
+
+    public async Task<List<SubtitleProviderConfig>> GetSubtitleProvidersAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.SubtitleProviders
+            .AsNoTracking()
+            .OrderBy(p => p.Priority)
+            .ThenBy(p => p.Id)
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task SaveSubtitleProvidersAsync(IEnumerable<SubtitleProviderConfig> providers, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var existing = await db.SubtitleProviders.ToListAsync(cancellationToken);
+        var byKey = existing.ToDictionary(x => x.ProviderKey, StringComparer.OrdinalIgnoreCase);
+
+        var priority = 1;
+        foreach (var item in providers.OrderBy(p => p.Priority))
+        {
+            if (byKey.TryGetValue(item.ProviderKey, out var target))
+            {
+                target.Enabled = item.Enabled;
+                target.Priority = priority++;
+                target.ApiKey = item.ApiKey.Trim();
+                target.Username = item.Username.Trim();
+                target.Password = item.Password;
+                target.BaseUrlOverride = item.BaseUrlOverride.Trim();
+            }
+            else
+            {
+                db.SubtitleProviders.Add(new SubtitleProviderConfig
+                {
+                    ProviderKey = item.ProviderKey.Trim().ToLowerInvariant(),
+                    DisplayName = item.DisplayName.Trim(),
+                    Enabled = item.Enabled,
+                    Priority = priority++,
+                    ApiKey = item.ApiKey.Trim(),
+                    Username = item.Username.Trim(),
+                    Password = item.Password,
+                    BaseUrlOverride = item.BaseUrlOverride.Trim()
+                });
+            }
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task<List<RequiredLanguage>> GetRequiredLanguagesAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        return await db.RequiredLanguages
+            .AsNoTracking()
+            .OrderBy(l => l.SortOrder)
+            .ThenBy(l => l.Code)
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task SaveRequiredLanguagesAsync(IEnumerable<RequiredLanguage> languages, CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var existing = await db.RequiredLanguages.ToListAsync(cancellationToken);
+        db.RequiredLanguages.RemoveRange(existing);
+        await db.SaveChangesAsync(cancellationToken);
+
+        var order = 1;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var lang in languages)
+        {
+            var iso1 = LanguageCodes.NormalizeToIso1(lang.Code);
+            if (iso1 == "und" || !seen.Add(iso1))
+                continue;
+
+            db.RequiredLanguages.Add(new RequiredLanguage
+            {
+                Code = iso1,
+                Name = string.IsNullOrWhiteSpace(lang.Name) ? LanguageCodes.GetDisplayName(iso1) : lang.Name.Trim(),
+                Enabled = lang.Enabled,
+                SortOrder = order++
+            });
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+    }
+}

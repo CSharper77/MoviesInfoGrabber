@@ -1,0 +1,1240 @@
+@page "/movies/{Id:int}"
+@implements IDisposable
+@inject MovieQueryService MovieQueries
+@inject ISettingsService SettingsService
+@inject ISubtitleWorkflowService SubtitleWorkflow
+@inject ITmdbClient TmdbClient
+@inject IBackgroundJobQueue JobQueue
+@inject IJobProgressNotifier ProgressNotifier
+@inject IMediaStreamRegistry MediaStreamRegistry
+@inject IJSRuntime JS
+
+<PageTitle>@(_movie?.Title ?? "Movie Detail") — MovieInfo</PageTitle>
+
+@if (_loading)
+{
+    <div class="empty-state"><h2>Loading movie details...</h2></div>
+}
+else if (_movie is null)
+{
+    <div class="empty-state">
+        <h2>Movie not found</h2>
+        <p>This movie may have been removed during a library scan.</p>
+        <a class="btn btn-primary" href="/">Back to Dashboard</a>
+    </div>
+}
+else
+{
+    var missingLangs = _movie.GetMissingLanguages(_requiredCodes);
+    var cacheBust = _movie.PosterUpdatedAtUtc?.Ticks ?? _movie.LastScannedAtUtc.Ticks;
+
+    <div class="page-header">
+        <div>
+            <div style="display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+                <a class="btn btn-secondary btn-sm" href="/">&larr; Dashboard</a>
+                <h1 style="margin:0;">
+                    @_movie.Title
+                    @if (_movie.Year is not null)
+                    {
+                        <span style="color:var(--text-muted); font-weight:500;">(@_movie.Year)</span>
+                    }
+                </h1>
+            </div>
+            <p class="subtitle-muted" style="margin-top:0.35rem;">
+                @_movie.Container.ToUpperInvariant() &middot; @FormatHelper.FormatFileSize(_movie.FileSizeBytes)
+                @if (!string.IsNullOrWhiteSpace(_movie.ResolutionLabel))
+                {
+                    <span>&middot; @_movie.ResolutionLabel</span>
+                }
+                @if (_movie.DurationSeconds is > 0)
+                {
+                    <span>&middot; @FormatHelper.FormatDuration(_movie.DurationSeconds)</span>
+                }
+                @if (!string.IsNullOrWhiteSpace(_movie.ImdbId))
+                {
+                    <span>&middot; IMDb: <code>@_movie.ImdbId</code></span>
+                }
+                @if (_movie.TmdbId is > 0)
+                {
+                    <span>&middot; TMDB: <code>@_movie.TmdbId</code></span>
+                }
+            </p>
+        </div>
+
+        <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+            <button class="btn btn-secondary" disabled="@_busy" @onclick="ReinspectMovieAsync">
+                &#8635; Re-inspect File
+            </button>
+        </div>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(_statusMessage))
+    {
+        <div class="alert @(_statusError ? "alert-danger" : "alert-success")" style="margin-bottom:1rem;">
+            @_statusMessage
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(_movie.LastError))
+    {
+        <div class="alert alert-warning" style="margin-bottom:1rem;">
+            <strong>Inspection Note:</strong> @_movie.LastError
+        </div>
+    }
+
+    <!-- Hero: Poster + File Metadata + Missing Subtitle Gap Check -->
+    <div class="detail-hero">
+        <div class="detail-poster-col">
+            <div class="detail-poster-box">
+                <div class="poster-frame">
+                    @if (_movie.HasAnyPoster)
+                    {
+                        <img src="/api/posters/@_movie.Id?v=@cacheBust" alt="@_movie.Title" />
+                    }
+                    else
+                    {
+                        <div class="poster-placeholder">
+                            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                                <rect x="2" y="4" width="20" height="16" rx="2" />
+                                <path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5" />
+                            </svg>
+                            <span>No Poster</span>
+                        </div>
+                    }
+                    <span class="poster-badge @GetPosterBadgeClass(_movie.PosterStatus)">
+                        @GetPosterBadgeLabel(_movie.PosterStatus)
+                    </span>
+                </div>
+            </div>
+
+            <div style="width:100%; max-width:240px; background:var(--bg-secondary); border:1px solid var(--border-color); border-radius:8px; padding:0.6rem 0.75rem; font-size:0.78rem;">
+                <div style="color:var(--text-muted); font-size:0.7rem; text-transform:uppercase; font-weight:700; margin-bottom:0.25rem;">
+                    Poster Source
+                </div>
+                @if (_movie.PosterStatus == PosterStatus.Embedded)
+                {
+                    <div style="color:#6ee7b7; font-weight:650;">&#10003; Embedded inside MKV</div>
+                    <div style="color:var(--text-secondary); margin-top:0.15rem;">
+                        Extracted directly from the video file's attachments.
+                    </div>
+                }
+                else if (_movie.PosterStatus == PosterStatus.TmdbCached)
+                {
+                    <div style="color:#93c5fd; font-weight:650;">&#8595; Fetched from TMDB (Not Embedded)</div>
+                    <div style="color:var(--text-secondary); margin-top:0.15rem;">
+                        Cached locally from TMDB — not inside the MKV file yet. Compile MKV below to embed as <code>cover.jpg</code>.
+                    </div>
+                }
+                else
+                {
+                    <div style="color:#fca5a5; font-weight:650;">&#10005; No Poster</div>
+                    <div style="color:var(--text-secondary); margin-top:0.15rem;">
+                        No embedded cover in file and none fetched from TMDB yet.
+                    </div>
+                }
+            </div>
+
+            <button class="btn btn-secondary" style="width:100%; max-width:240px;" @onclick="OpenPosterModalAsync">
+                Search / Change Poster
+            </button>
+        </div>
+
+        <div>
+            <div class="panel" style="margin-bottom:1rem;">
+                <div class="panel-header" style="margin-bottom:0.6rem;">
+                    <h2>File &amp; Metadata Summary</h2>
+                    @if (_movie.IsComplete(_requiredCodes))
+                    {
+                        <span class="tag tag-ok">&#10003; Library Complete</span>
+                    }
+                    else if (_movie.NeedsMuxing(_requiredCodes))
+                    {
+                        <span class="tag tag-warn">Needs MKV Compilation</span>
+                    }
+                </div>
+
+                <div class="mono-path" style="margin-bottom:0.75rem;">@_movie.FilePath</div>
+
+                <div style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+                    @if (_movie.PosterStatus == PosterStatus.Embedded)
+                    {
+                        <span class="tag tag-ok">Poster: Embedded in MKV</span>
+                    }
+                    else if (_movie.PosterStatus == PosterStatus.TmdbCached)
+                    {
+                        <span class="tag tag-info">Poster: Fetched from TMDB (Pending Embed)</span>
+                    }
+                    else
+                    {
+                        <span class="tag tag-missing">Poster: Missing</span>
+                    }
+
+                    @if (_movie.HasExternalSubtitles)
+                    {
+                        <span class="tag tag-warn">External .srt Pending Mux</span>
+                    }
+                    else if (_movie.SubtitleTracks.Count > 0)
+                    {
+                        <span class="tag tag-ok">Subtitles: Embedded</span>
+                    }
+
+                    @if (!string.Equals(_movie.Container, "mkv", StringComparison.OrdinalIgnoreCase))
+                    {
+                        <span class="tag tag-warn">Container: @_movie.Container.ToUpperInvariant() &rarr; MKV</span>
+                    }
+                    else
+                    {
+                        <span class="tag tag-neutral">Container: MKV</span>
+                    }
+                </div>
+
+                @if (!string.IsNullOrWhiteSpace(_movie.Overview))
+                {
+                    <p style="color:var(--text-secondary); margin:0 0 0.75rem; font-size:0.88rem;">@_movie.Overview</p>
+                }
+
+                <div style="display:flex; gap:0.5rem; flex-wrap:wrap; font-size:0.8rem; color:var(--text-muted);">
+                    <span>OpenSubtitles Hash: <code>@(_movie.OpenSubtitlesHash ?? "N/A")</code></span>
+                    @if (_movie.LastMuxedAtUtc is not null)
+                    {
+                        <span>&middot; Last Muxed: @_movie.LastMuxedAtUtc.Value.ToLocalTime().ToString("g")</span>
+                    }
+                </div>
+            </div>
+
+            <!-- Missing Subtitle Gap Check & Auto-Fetch -->
+            <div class="panel" style="margin-bottom:0;">
+                <div class="panel-header" style="margin-bottom:0.65rem;">
+                    <h2>Required Subtitle Coverage</h2>
+                    <button class="btn btn-primary btn-sm"
+                            disabled="@(_busy || missingLangs.Count == 0)"
+                            @onclick="FetchMissingSubtitlesAsync">
+                        Fetch Missing (@missingLangs.Count)
+                    </button>
+                </div>
+
+                <div style="display:flex; flex-wrap:wrap; gap:0.55rem; align-items:center;">
+                    @foreach (var req in _requiredLanguages)
+                    {
+                        var hasEmbedded = _movie.SubtitleTracks.Any(s =>
+                            s.SourceType == SubtitleSourceType.Embedded &&
+                            s.LanguageCode.Equals(req.Code, StringComparison.OrdinalIgnoreCase));
+                        var hasExternal = _movie.SubtitleTracks.Any(s =>
+                            s.SourceType != SubtitleSourceType.Embedded &&
+                            s.LanguageCode.Equals(req.Code, StringComparison.OrdinalIgnoreCase));
+
+                        <div style="display:flex; align-items:center; gap:0.35rem; background:var(--bg-secondary); border:1px solid var(--border-color); border-radius:8px; padding:0.4rem 0.65rem;">
+                            @if (hasEmbedded)
+                            {
+                                <span class="tag tag-ok">@req.Code.ToUpperInvariant() Embedded</span>
+                            }
+                            else if (hasExternal)
+                            {
+                                <span class="tag tag-ext">@req.Code.ToUpperInvariant() External .srt</span>
+                            }
+                            else
+                            {
+                                <span class="tag tag-missing">@req.Code.ToUpperInvariant() Missing</span>
+                            }
+                            <button class="btn btn-secondary btn-sm"
+                                    @onclick="() => OpenSubtitleSearchModalAsync(req.Code, null)">
+                                @(hasEmbedded || hasExternal ? "Search More" : "Fetch")
+                            </button>
+                        </div>
+                    }
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 1. Inspection Summary: Video & Audio Tracks -->
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:1rem; margin-bottom:1.25rem;">
+        <section class="panel" style="margin-bottom:0;">
+            <div class="panel-header"><h2>Video Tracks (@_movie.VideoTracks.Count)</h2></div>
+            @if (_movie.VideoTracks.Count == 0)
+            {
+                <p class="subtitle-muted">No video tracks detected (check ffprobe availability).</p>
+            }
+            else
+            {
+                <table class="data-table">
+                    <thead>
+                        <tr><th>#</th><th>Codec</th><th>Resolution</th><th>FPS</th><th>Pixel Fmt</th></tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var v in _movie.VideoTracks)
+                        {
+                            <tr>
+                                <td>@v.StreamIndex</td>
+                                <td><strong>@v.Codec.ToUpperInvariant()</strong> @(v.Profile is not null ? $"({v.Profile})" : "")</td>
+                                <td>@(v.Width)x@(v.Height)</td>
+                                <td>@(v.FrameRate ?? "—")</td>
+                                <td>@(v.PixelFormat ?? "—")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            }
+        </section>
+
+        <section class="panel" style="margin-bottom:0;">
+            <div class="panel-header"><h2>Audio Tracks (@_movie.AudioTracks.Count)</h2></div>
+            @if (_movie.AudioTracks.Count == 0)
+            {
+                <p class="subtitle-muted">No audio tracks detected.</p>
+            }
+            else
+            {
+                <table class="data-table">
+                    <thead>
+                        <tr><th>#</th><th>Language</th><th>Codec</th><th>Channels</th><th>Flags</th></tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var a in _movie.AudioTracks)
+                        {
+                            <tr>
+                                <td>@a.StreamIndex</td>
+                                <td><span class="tag tag-neutral">@a.LanguageCode.ToUpperInvariant()</span> @a.LanguageName</td>
+                                <td><strong>@a.Codec.ToUpperInvariant()</strong></td>
+                                <td>@(a.ChannelLayout ?? $"{a.Channels}ch")</td>
+                                <td>
+                                    @if (a.IsDefault)
+                                    {
+                                        <span class="tag tag-info">Default</span>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            }
+        </section>
+    </div>
+
+    <!-- 2. Existing Subtitles (Embedded + Companion .srt) -->
+    <section class="panel">
+        <div class="panel-header">
+            <h2>Subtitle Tracks (@_movie.SubtitleTracks.Count)</h2>
+            <span class="subtitle-muted">Embedded streams and companion <code>.srt</code> files in movie folder or <code>Subs/</code></span>
+        </div>
+
+        @if (_movie.SubtitleTracks.Count == 0)
+        {
+            <p class="subtitle-muted">No embedded or companion <code>.srt</code> subtitles found yet. Use <strong>Fetch Missing</strong> above to download subtitles.</p>
+        }
+        else
+        {
+            <div style="overflow-x:auto;">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Mux</th>
+                            <th>Default</th>
+                            <th>Source</th>
+                            <th>Language</th>
+                            <th>File / Release</th>
+                            <th>Sync Status</th>
+                            <th style="text-align:right;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var sub in _movie.SubtitleTracks)
+                        {
+                            var isSelected = _selectedPreviewSubId == sub.Id;
+                            <tr style="@(isSelected ? "background: rgba(59, 130, 246, 0.08);" : "")">
+                                <td>
+                                    <input type="checkbox" checked="@sub.IncludeInMux"
+                                           @onchange="async e => await ToggleIncludeTrackAsync(sub, (bool)(e.Value ?? true))" />
+                                </td>
+                                <td>
+                                    <input type="radio" name="defaultSubTrack" checked="@sub.IsDefault"
+                                           @onchange="async () => await SetDefaultTrackAsync(sub.Id)" />
+                                </td>
+                                <td>
+                                    @if (sub.SourceType == SubtitleSourceType.Embedded)
+                                    {
+                                        <span class="tag tag-info">Embedded #@sub.StreamIndex</span>
+                                    }
+                                    else if (sub.SourceType == SubtitleSourceType.Downloaded)
+                                    {
+                                        <span class="tag tag-ok">Downloaded</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="tag tag-neutral">Local .srt</span>
+                                    }
+                                </td>
+                                <td>
+                                    <select class="select" style="padding:0.25rem 0.4rem; font-size:0.8rem;"
+                                            value="@sub.LanguageCode"
+                                            disabled="@(sub.SourceType == SubtitleSourceType.Embedded)"
+                                            @onchange="async e => await ChangeTrackLanguageAsync(sub, e.Value?.ToString() ?? sub.LanguageCode)">
+                                        @foreach (var lang in LanguageCodes.All)
+                                        {
+                                            <option value="@lang.Iso1">@lang.Iso1.ToUpperInvariant() — @lang.Name</option>
+                                        }
+                                        @if (!LanguageCodes.All.Any(l => l.Iso1 == sub.LanguageCode))
+                                        {
+                                            <option value="@sub.LanguageCode">@sub.LanguageCode.ToUpperInvariant()</option>
+                                        }
+                                    </select>
+                                </td>
+                                <td>
+                                    <div style="font-weight:500;">
+                                        @(sub.SourceType == SubtitleSourceType.Embedded
+                                            ? (sub.Title ?? sub.Codec)
+                                            : Path.GetFileName(sub.ExternalFilePath ?? sub.Title ?? "subtitle.srt"))
+                                    </div>
+                                    <div style="font-size:0.74rem; color:var(--text-muted);">
+                                        @if (!string.IsNullOrWhiteSpace(sub.ProviderName))
+                                        {
+                                            <span>@sub.ProviderName</span>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(sub.ReleaseName))
+                                        {
+                                            <span> &middot; @sub.ReleaseName</span>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(sub.DetectedEncoding))
+                                        {
+                                            <span> &middot; Encoding: @sub.DetectedEncoding &rarr; UTF-8</span>
+                                        }
+                                    </div>
+                                </td>
+                                <td>
+                                    <span class="tag @GetSyncBadgeClass(sub.SyncState)" title="@sub.LastSyncMessage">
+                                        @sub.SyncState
+                                    </span>
+                                    @if (!string.IsNullOrWhiteSpace(sub.LastSyncEngine))
+                                    {
+                                        <div style="font-size:0.72rem; color:var(--text-muted);">@sub.LastSyncEngine</div>
+                                    }
+                                </td>
+                                <td style="text-align:right; white-space:nowrap;">
+                                    <button class="btn @(isSelected ? "btn-primary" : "btn-secondary") btn-sm"
+                                            @onclick="() => SelectSubtitleForPreviewAsync(sub)">
+                                        Preview
+                                    </button>
+                                    @if (sub.SourceType != SubtitleSourceType.Embedded)
+                                    {
+                                        <button class="btn btn-success btn-sm"
+                                                disabled="@_busy"
+                                                @onclick="() => FixSyncAsync(sub)">
+                                            Fix Sync
+                                        </button>
+                                        <button class="btn btn-secondary btn-sm"
+                                                @onclick="() => OpenSubtitleSearchModalAsync(sub.LanguageCode, sub.Id)">
+                                            Swap
+                                        </button>
+                                        <button class="btn btn-danger btn-sm"
+                                                title="Delete loose .srt file"
+                                                @onclick="() => DeleteExternalSubtitleAsync(sub)">
+                                            &times;
+                                        </button>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+
+    <!-- 3. In-Browser Subtitle Sync Preview & Fix -->
+    <section class="panel">
+        <div class="panel-header">
+            <h2>In-Browser Subtitle Sync Preview &amp; Auto-Fix</h2>
+            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                <label style="font-size:0.8rem; color:var(--text-secondary);">Sync Engine:</label>
+                <select class="select" style="padding:0.3rem 0.55rem;" @bind="_selectedSyncEngine">
+                    <option value="@SyncEnginePreference.Alass">alass</option>
+                    <option value="@SyncEnginePreference.Ffsubsync">ffsubsync</option>
+                    <option value="@SyncEnginePreference.Auto">Auto (alass &rarr; ffsubsync)</option>
+                </select>
+                @if (SelectedPreviewTrack is not null && SelectedPreviewTrack.SourceType != SubtitleSourceType.Embedded)
+                {
+                    <button class="btn btn-success btn-sm" disabled="@_busy" @onclick="() => FixSyncAsync(SelectedPreviewTrack)">
+                        &#9889; Fix Sync (@SelectedPreviewTrack.LanguageCode.ToUpperInvariant())
+                    </button>
+                }
+            </div>
+        </div>
+
+        <div class="player-controls-bar">
+            <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                <label style="font-size:0.8rem; color:var(--text-secondary);">Preview Subtitle:</label>
+                <select class="select" value="@_selectedPreviewSubId" @onchange="OnPreviewSubtitleDropdownChangedAsync">
+                    <option value="0">— None —</option>
+                    @foreach (var s in _movie.SubtitleTracks)
+                    {
+                        <option value="@s.Id">
+                            [@s.LanguageCode.ToUpperInvariant()] @(s.SourceType == SubtitleSourceType.Embedded ? $"Embedded #{s.StreamIndex}" : Path.GetFileName(s.ExternalFilePath ?? "sub.srt"))
+                        </option>
+                    }
+                </select>
+            </div>
+
+            <!-- Quick dialogue scene jumps (shifts both ffmpeg preview stream & VTT track cleanly!) -->
+            <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                <span style="font-size:0.78rem; color:var(--text-muted);">Jump Scene:</span>
+                @foreach (var mins in new[] { 0, 5, 15, 30, 45, 60 })
+                {
+                    var sec = mins * 60;
+                    if (_movie.DurationSeconds is null || sec < _movie.DurationSeconds.Value)
+                    {
+                        <button class="btn @(_previewStartSeconds == sec ? "btn-primary" : "btn-secondary") btn-sm"
+                                @onclick="() => JumpPreviewToSecondsAsync(sec)">
+                            @(mins)m
+                        </button>
+                    }
+                }
+                <input class="input" style="width:76px; padding:0.25rem 0.45rem; font-size:0.8rem;"
+                       placeholder="MM:SS" @bind="_customJumpTime" />
+                <button class="btn btn-secondary btn-sm" @onclick="JumpPreviewCustomAsync">Go</button>
+            </div>
+        </div>
+
+        <div class="player-wrapper">
+            <video id="moviePreviewPlayer" class="player-video" controls preload="none" crossorigin="anonymous">
+                <source src="@BuildVideoStreamUrl()" type="video/mp4" />
+                @if (SelectedPreviewTrack is not null)
+                {
+                    <track kind="subtitles"
+                           src="@BuildSubtitleVttUrl(SelectedPreviewTrack)"
+                           srclang="@SelectedPreviewTrack.LanguageCode"
+                           label="@SelectedPreviewTrack.LanguageName"
+                           default />
+                }
+            </video>
+        </div>
+
+        @if (SelectedPreviewTrack is not null && SelectedPreviewTrack.SourceType != SubtitleSourceType.Embedded)
+        {
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap; font-size:0.82rem; color:var(--text-secondary);">
+                <div>
+                    Active Track: <strong>@Path.GetFileName(SelectedPreviewTrack.ExternalFilePath ?? "")</strong>
+                    @if (_previewManualOffsetMs != 0)
+                    {
+                        <span class="tag tag-warn" style="margin-left:0.4rem;">
+                            Live Offset Preview: @(_previewManualOffsetMs > 0 ? "+" : "")@(_previewManualOffsetMs)ms
+                        </span>
+                    }
+                </div>
+                <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
+                    <span style="color:var(--text-muted);">Manual Nudge:</span>
+                    <button class="btn btn-secondary btn-sm" @onclick="() => NudgePreviewOffsetAsync(-500)">-500ms</button>
+                    <button class="btn btn-secondary btn-sm" @onclick="() => NudgePreviewOffsetAsync(-100)">-100ms</button>
+                    <button class="btn btn-secondary btn-sm" @onclick="() => NudgePreviewOffsetAsync(100)">+100ms</button>
+                    <button class="btn btn-secondary btn-sm" @onclick="() => NudgePreviewOffsetAsync(500)">+500ms</button>
+                    @if (_previewManualOffsetMs != 0)
+                    {
+                        <button class="btn btn-primary btn-sm" @onclick="SaveManualOffsetAsync">Save Shift to .srt</button>
+                        <button class="btn btn-secondary btn-sm" @onclick="ResetPreviewOffsetAsync">Reset</button>
+                    }
+                </div>
+            </div>
+        }
+    </section>
+
+    <!-- 4. Compile & Replace (Single MKV, Zero Re-encoding) -->
+    <section class="panel">
+        <div class="panel-header">
+            <h2>Compile &amp; Replace — Single MKV (Zero Re-encoding)</h2>
+            <button class="btn btn-success" disabled="@_busy" @onclick="CompileAndReplaceMkvAsync">
+                &#9881; Build MKV &amp; Replace Original
+            </button>
+        </div>
+
+        @{
+            var keptEmbedded = _movie.SubtitleTracks.Where(s => s.SourceType == SubtitleSourceType.Embedded && s.IncludeInMux).ToList();
+            var keptExternal = _movie.SubtitleTracks.Where(s => s.SourceType != SubtitleSourceType.Embedded && s.IncludeInMux).ToList();
+            var coverSource = _movie.EffectivePosterPath;
+        }
+
+        <div class="compile-summary-box">
+            <div class="compile-item">
+                <div class="compile-item-label">Video &amp; Audio</div>
+                <div><strong>Stream Copy (Lossless)</strong></div>
+                <div class="form-hint">@_movie.VideoTracks.Count video + @_movie.AudioTracks.Count audio track(s) untouched.</div>
+            </div>
+            <div class="compile-item">
+                <div class="compile-item-label">Subtitles Included</div>
+                <div><strong>@(keptEmbedded.Count + keptExternal.Count) Track(s)</strong></div>
+                <div class="form-hint">@keptEmbedded.Count embedded + @keptExternal.Count external <code>.srt</code> with ISO-639-2 tags &amp; default flag.</div>
+            </div>
+            <div class="compile-item">
+                <div class="compile-item-label">Embedded Poster</div>
+                @if (_movie.PosterStatus == PosterStatus.Embedded)
+                {
+                    <div><strong>Already Embedded in MKV</strong></div>
+                    <div class="form-hint">Existing embedded <code>cover.jpg</code> will be preserved.</div>
+                }
+                else if (_movie.PosterStatus == PosterStatus.TmdbCached && coverSource is not null)
+                {
+                    <div><strong>New TMDB Poster &rarr; cover.jpg</strong></div>
+                    <div class="form-hint">Fetched TMDB poster will be embedded into the MKV as <code>cover.jpg</code> (<code>image/jpeg</code>).</div>
+                }
+                else
+                {
+                    <div><strong>None</strong></div>
+                    <div class="form-hint">No poster embedded or fetched from TMDB yet.</div>
+                }
+            </div>
+            <div class="compile-item">
+                <div class="compile-item-label">Safe Replace Policy</div>
+                <div><strong>Verify <code>.mkv.tmp</code> First</strong></div>
+                <div class="form-hint">
+                    Backup original: @(_settings.KeepOriginalBackup ? "Keep .bak" : "Delete after verify") &middot;
+                    Loose .srt: @(_settings.DeleteLooseSrtAfterMux ? "Clean up" : "Keep")
+                </div>
+            </div>
+        </div>
+    </section>
+}
+
+<!-- Modal: Search / Swap Subtitles -->
+@if (_showSubModal)
+{
+    <div class="modal-backdrop" @onclick="CloseSubModal">
+        <div class="modal-card" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <h3>
+                    @(_swapTrackId is not null ? "Swap Subtitle" : "Search Subtitles") — @LanguageCodes.GetDisplayName(_subSearchLang) (@_subSearchLang.ToUpperInvariant())
+                </h3>
+                <button class="btn btn-secondary btn-sm" @onclick="CloseSubModal">&times;</button>
+            </div>
+            <div class="modal-body">
+                @if (_searchingSubs)
+                {
+                    <p class="subtitle-muted">Querying enabled subtitle providers in priority order (hash match first, then IMDb ID)...</p>
+                }
+                else if (!string.IsNullOrWhiteSpace(_subModalError))
+                {
+                    <div class="alert alert-danger">@_subModalError</div>
+                }
+                else if (_subCandidates.Count == 0)
+                {
+                    <div class="alert alert-warning">
+                        No matching subtitles were returned by your enabled providers. Check API keys and enabled providers in <a href="/settings" style="text-decoration:underline;">Settings</a>.
+                    </div>
+                }
+                else
+                {
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Provider</th>
+                                <th>Release Name</th>
+                                <th>Match</th>
+                                <th>Downloads</th>
+                                <th style="text-align:right;">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var cand in _subCandidates)
+                            {
+                                <tr>
+                                    <td><span class="tag tag-info">@cand.ProviderDisplayName</span></td>
+                                    <td>
+                                        <div style="font-weight:500;">@cand.ReleaseName</div>
+                                        <div style="font-size:0.74rem; color:var(--text-muted);">
+                                            @cand.FileName @(cand.HearingImpaired ? " · HI" : "")
+                                        </div>
+                                    </td>
+                                    <td>
+                                        @if (cand.MatchedByHash)
+                                        {
+                                            <span class="tag tag-ok">Hash Match</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="tag tag-neutral">IMDb/Title</span>
+                                        }
+                                    </td>
+                                    <td>@cand.DownloadCount</td>
+                                    <td style="text-align:right;">
+                                        <button class="btn btn-primary btn-sm"
+                                                disabled="@_downloadingSub"
+                                                @onclick="() => DownloadSubtitleCandidateAsync(cand)">
+                                            @(_swapTrackId is not null ? "Swap & Convert UTF-8" : "Download")
+                                        </button>
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                }
+            </div>
+        </div>
+    </div>
+}
+
+<!-- Modal: TMDB Poster Search & Manual Override -->
+@if (_showPosterModal)
+{
+    <div class="modal-backdrop" @onclick="ClosePosterModal">
+        <div class="modal-card" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <h3>Search / Change Poster (TMDB)</h3>
+                <button class="btn btn-secondary btn-sm" @onclick="ClosePosterModal">&times;</button>
+            </div>
+            <div class="modal-body">
+                @if (!_settings.TmdbEnabled || string.IsNullOrWhiteSpace(_settings.TmdbReadAccessToken))
+                {
+                    <div class="alert alert-warning">
+                        TMDB is not enabled or missing a Read Access Token. Configure TMDB in <a href="/settings" style="text-decoration:underline;">Settings</a>.
+                    </div>
+                }
+                else
+                {
+                    <div style="display:flex; gap:0.55rem; margin-bottom:1rem; flex-wrap:wrap;">
+                        <input class="input" style="flex:1; min-width:200px;" placeholder="Movie title..." @bind="_posterSearchQuery" />
+                        <input class="input" style="width:100px;" type="number" placeholder="Year" @bind="_posterSearchYear" />
+                        <button class="btn btn-primary" disabled="@_searchingPosters" @onclick="SearchTmdbMoviesAsync">
+                            @(_searchingPosters ? "Searching..." : "Search TMDB")
+                        </button>
+                    </div>
+
+                    @if (_selectedTmdbMovie is not null && _tmdbPosters.Count > 0)
+                    {
+                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.75rem;">
+                            <strong>Posters for @_selectedTmdbMovie.Title (@_selectedTmdbMovie.Year)</strong>
+                            <button class="btn btn-secondary btn-sm" @onclick="() => { _selectedTmdbMovie = null; _tmdbPosters = []; }">
+                                &larr; Back to Movie Matches
+                            </button>
+                        </div>
+
+                        <div class="poster-picker-grid">
+                            @foreach (var p in _tmdbPosters)
+                            {
+                                <div class="poster-pick-item" @onclick="() => ApplySelectedPosterAsync(_selectedTmdbMovie, p.FilePath)">
+                                    <img src="@p.PreviewUrl" alt="Poster option" loading="lazy" />
+                                    <div class="poster-pick-meta">
+                                        @(p.Width)x@(p.Height) · @((p.Language ?? "any").ToUpperInvariant())
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                    else if (_tmdbMatches.Count > 0)
+                    {
+                        <div class="poster-picker-grid">
+                            @foreach (var m in _tmdbMatches)
+                            {
+                                <div class="poster-pick-item" @onclick="() => LoadPostersForTmdbMovieAsync(m)">
+                                    @if (!string.IsNullOrWhiteSpace(m.PosterPath))
+                                    {
+                                        <img src="https://image.tmdb.org/t/p/w342@(m.PosterPath)" alt="@m.Title" loading="lazy" />
+                                    }
+                                    else
+                                    {
+                                        <div style="aspect-ratio:2/3; display:flex; align-items:center; justify-content:center; color:var(--text-muted);">No Image</div>
+                                    }
+                                    <div class="poster-pick-meta">
+                                        <strong style="color:var(--text-primary); display:block;">@m.Title</strong>
+                                        <span>@(m.Year?.ToString() ?? "—")</span>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                }
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public int Id { get; set; }
+
+    private Movie? _movie;
+    private AppSettings _settings = new();
+    private List<RequiredLanguage> _requiredLanguages = [];
+    private List<string> _requiredCodes = [];
+    private bool _loading = true;
+    private bool _busy;
+    private string? _statusMessage;
+    private bool _statusError;
+
+    // Preview player state
+    private int _selectedPreviewSubId;
+    private int _previewStartSeconds;
+    private int _previewManualOffsetMs;
+    private string _customJumpTime = string.Empty;
+    private SyncEnginePreference _selectedSyncEngine = SyncEnginePreference.Alass;
+
+    // Subtitle search/swap modal state
+    private bool _showSubModal;
+    private bool _searchingSubs;
+    private bool _downloadingSub;
+    private string _subSearchLang = "en";
+    private int? _swapTrackId;
+    private string? _subModalError;
+    private List<SubtitleSearchResult> _subCandidates = [];
+
+    // Poster modal state
+    private bool _showPosterModal;
+    private bool _searchingPosters;
+    private string _posterSearchQuery = string.Empty;
+    private int? _posterSearchYear;
+    private List<TmdbMovieMatch> _tmdbMatches = [];
+    private TmdbMovieMatch? _selectedTmdbMovie;
+    private List<TmdbPosterOption> _tmdbPosters = [];
+
+    private MovieSubtitleTrack? SelectedPreviewTrack =>
+        _movie?.SubtitleTracks.FirstOrDefault(s => s.Id == _selectedPreviewSubId);
+
+    protected override async Task OnInitializedAsync()
+    {
+        ProgressNotifier.OnProgress += HandleJobProgress;
+        await LoadMovieAsync();
+    }
+
+    private async Task LoadMovieAsync(bool reloadPlayerTrack = false)
+    {
+        _loading = _movie is null;
+        _settings = await SettingsService.GetAppSettingsAsync();
+        _selectedSyncEngine = _settings.DefaultSyncEngine;
+        _requiredLanguages = (await SettingsService.GetRequiredLanguagesAsync()).Where(l => l.Enabled).OrderBy(l => l.SortOrder).ToList();
+        _requiredCodes = _requiredLanguages.Select(l => l.Code).ToList();
+        _movie = await MovieQueries.GetMovieDetailAsync(Id);
+        _loading = false;
+
+        if (_movie is not null)
+        {
+            if (_selectedPreviewSubId == 0 || !_movie.SubtitleTracks.Any(s => s.Id == _selectedPreviewSubId))
+            {
+                var firstExt = _movie.SubtitleTracks.FirstOrDefault(s => s.SourceType != SubtitleSourceType.Embedded)
+                               ?? _movie.SubtitleTracks.FirstOrDefault();
+                _selectedPreviewSubId = firstExt?.Id ?? 0;
+            }
+
+            if (reloadPlayerTrack && SelectedPreviewTrack is not null)
+            {
+                await RefreshPlayerTrackJsAsync();
+            }
+        }
+    }
+
+    private void HandleJobProgress(JobProgressUpdate update)
+    {
+        if (update.MovieId != Id) return;
+
+        if (update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+        {
+            _busy = false;
+            _statusMessage = update.Message;
+            _statusError = update.Status == BackgroundJobStatus.Failed;
+
+            _ = InvokeAsync(async () =>
+            {
+                await LoadMovieAsync(reloadPlayerTrack: update.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch);
+                if (update.JobType == BackgroundJobType.MkvCompile)
+                {
+                    try
+                    {
+                        var track = SelectedPreviewTrack;
+                        await JS.InvokeVoidAsync(
+                            "movieInfoPlayer.restoreVideoSource",
+                            "moviePreviewPlayer",
+                            BuildVideoStreamUrl(),
+                            track is not null ? BuildSubtitleVttUrl(track) : null,
+                            track?.LanguageCode,
+                            track?.LanguageName);
+                    }
+                    catch { }
+                }
+                StateHasChanged();
+            });
+        }
+    }
+
+    private async Task ReinspectMovieAsync()
+    {
+        _busy = true;
+        _statusMessage = null;
+        await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.MovieInspect,
+            $"Inspecting {_movie!.Title}",
+            MovieId: Id));
+    }
+
+    private async Task FetchMissingSubtitlesAsync()
+    {
+        _busy = true;
+        _statusMessage = null;
+        await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.SubtitleFetch,
+            $"Fetching Subtitles — {_movie!.Title}",
+            MovieId: Id));
+    }
+
+    private async Task FixSyncAsync(MovieSubtitleTrack sub)
+    {
+        _busy = true;
+        _statusMessage = null;
+        _previewManualOffsetMs = 0;
+        _selectedPreviewSubId = sub.Id;
+
+        await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.SubtitleSync,
+            $"Syncing {sub.LanguageCode.ToUpperInvariant()} — {_movie!.Title}",
+            MovieId: Id,
+            SubtitleTrackId: sub.Id,
+            SyncEngineOverride: _selectedSyncEngine));
+    }
+
+    private async Task CompileAndReplaceMkvAsync()
+    {
+        if (_movie is null) return;
+        _busy = true;
+        _statusMessage = null;
+
+        // Release browser preview player & kill any active ffmpeg stream holding the file handle
+        try { await JS.InvokeVoidAsync("movieInfoPlayer.releaseVideo", "moviePreviewPlayer"); } catch { }
+        await MediaStreamRegistry.ReleaseMovieStreamsAsync(_movie.Id);
+
+        var keepEmbedded = _movie.SubtitleTracks
+            .Where(s => s.SourceType == SubtitleSourceType.Embedded && s.IncludeInMux && s.StreamIndex.HasValue)
+            .Select(s => s.StreamIndex!.Value)
+            .ToList();
+
+        var externalInputs = _movie.SubtitleTracks
+            .Where(s => s.SourceType != SubtitleSourceType.Embedded && s.IncludeInMux && !string.IsNullOrWhiteSpace(s.ExternalFilePath))
+            .Select(s => new MkvMuxSubtitleInput(
+                IsEmbedded: false,
+                EmbeddedStreamIndex: null,
+                ExternalFilePath: s.ExternalFilePath,
+                LanguageCode: s.LanguageCode,
+                TrackName: s.LanguageName,
+                IsDefault: s.IsDefault,
+                IsForced: s.IsForced))
+            .ToList();
+
+        var muxRequest = new MkvMuxRequest(
+            MovieId: _movie.Id,
+            SourceMediaPath: _movie.FilePath,
+            CoverImagePath: _movie.EffectivePosterPath,
+            KeepEmbeddedSubtitleStreamIndices: keepEmbedded,
+            ExternalSubtitles: externalInputs,
+            DefaultSubtitleLanguageCode: _settings.DefaultSubtitleLanguageCode,
+            KeepOriginalBackup: _settings.KeepOriginalBackup,
+            DeleteLooseSrtAfterMux: _settings.DeleteLooseSrtAfterMux);
+
+        await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.MkvCompile,
+            $"Compiling MKV — {_movie.Title}",
+            MovieId: _movie.Id,
+            MuxRequest: muxRequest));
+    }
+
+    private async Task ToggleIncludeTrackAsync(MovieSubtitleTrack sub, bool include)
+    {
+        sub.IncludeInMux = include;
+        await MovieQueries.UpdateSubtitleTrackSelectionAsync(sub.Id, include);
+    }
+
+    private async Task SetDefaultTrackAsync(int trackId)
+    {
+        await MovieQueries.SetDefaultSubtitleTrackAsync(Id, trackId);
+        await LoadMovieAsync();
+    }
+
+    private async Task ChangeTrackLanguageAsync(MovieSubtitleTrack sub, string lang)
+    {
+        await MovieQueries.UpdateSubtitleLanguageAsync(sub.Id, lang);
+        await LoadMovieAsync();
+    }
+
+    private async Task DeleteExternalSubtitleAsync(MovieSubtitleTrack sub)
+    {
+        await MovieQueries.DeleteExternalSubtitleAsync(sub.Id, deleteFileFromDisk: true);
+        if (_selectedPreviewSubId == sub.Id)
+            _selectedPreviewSubId = 0;
+        await LoadMovieAsync(reloadPlayerTrack: true);
+        _statusMessage = $"Deleted external subtitle file '{Path.GetFileName(sub.ExternalFilePath ?? "")}'.";
+        _statusError = false;
+    }
+
+    // Preview player helpers
+    private string BuildVideoStreamUrl() =>
+        _previewStartSeconds > 0
+            ? $"/api/media/{Id}/stream?start={_previewStartSeconds}"
+            : $"/api/media/{Id}/stream";
+
+    private string BuildSubtitleVttUrl(MovieSubtitleTrack track) =>
+        $"/api/subtitles/{track.Id}/vtt?v={track.Revision}&startSec={_previewStartSeconds}&offsetMs={_previewManualOffsetMs}";
+
+    private async Task SelectSubtitleForPreviewAsync(MovieSubtitleTrack sub)
+    {
+        _selectedPreviewSubId = sub.Id;
+        _previewManualOffsetMs = 0;
+        await RefreshPlayerTrackJsAsync();
+    }
+
+    private async Task OnPreviewSubtitleDropdownChangedAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var id))
+        {
+            _selectedPreviewSubId = id;
+            _previewManualOffsetMs = 0;
+            await RefreshPlayerTrackJsAsync();
+        }
+    }
+
+    private async Task JumpPreviewToSecondsAsync(int seconds)
+    {
+        _previewStartSeconds = Math.Max(0, seconds);
+        await ReloadVideoAndTrackJsAsync(autoPlay: true);
+    }
+
+    private async Task JumpPreviewCustomAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_customJumpTime)) return;
+        var parts = _customJumpTime.Trim().Split(':');
+        int totalSec = 0;
+        if (parts.Length == 2 && int.TryParse(parts[0], out var m) && int.TryParse(parts[1], out var s))
+            totalSec = m * 60 + s;
+        else if (parts.Length == 3 && int.TryParse(parts[0], out var h) && int.TryParse(parts[1], out m) && int.TryParse(parts[2], out s))
+            totalSec = h * 3600 + m * 60 + s;
+        else if (int.TryParse(_customJumpTime.Trim(), out var rawSec))
+            totalSec = rawSec;
+
+        await JumpPreviewToSecondsAsync(totalSec);
+    }
+
+    private async Task NudgePreviewOffsetAsync(int deltaMs)
+    {
+        _previewManualOffsetMs += deltaMs;
+        await RefreshPlayerTrackJsAsync();
+    }
+
+    private async Task ResetPreviewOffsetAsync()
+    {
+        _previewManualOffsetMs = 0;
+        await RefreshPlayerTrackJsAsync();
+    }
+
+    private async Task SaveManualOffsetAsync()
+    {
+        if (SelectedPreviewTrack is null || _previewManualOffsetMs == 0) return;
+        var delta = _previewManualOffsetMs;
+        await MovieQueries.ApplyManualSubtitleOffsetAsync(SelectedPreviewTrack.Id, delta);
+        _previewManualOffsetMs = 0;
+        await LoadMovieAsync(reloadPlayerTrack: true);
+        _statusMessage = $"Saved {(delta > 0 ? "+" : "")}{delta}ms shift directly into .srt file.";
+        _statusError = false;
+    }
+
+    private async Task RefreshPlayerTrackJsAsync()
+    {
+        try
+        {
+            var track = SelectedPreviewTrack;
+            if (track is null)
+            {
+                await JS.InvokeVoidAsync("movieInfoPlayer.reloadTrack", "moviePreviewPlayer", null, null, null);
+            }
+            else
+            {
+                await JS.InvokeVoidAsync(
+                    "movieInfoPlayer.reloadTrack",
+                    "moviePreviewPlayer",
+                    BuildSubtitleVttUrl(track),
+                    track.LanguageCode,
+                    track.LanguageName);
+            }
+        }
+        catch (JSDisconnectedException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private async Task ReloadVideoAndTrackJsAsync(bool autoPlay)
+    {
+        try
+        {
+            var track = SelectedPreviewTrack;
+            await JS.InvokeVoidAsync(
+                "movieInfoPlayer.reloadVideoAndTrack",
+                "moviePreviewPlayer",
+                BuildVideoStreamUrl(),
+                track is not null ? BuildSubtitleVttUrl(track) : null,
+                track?.LanguageCode,
+                track?.LanguageName,
+                autoPlay);
+        }
+        catch (JSDisconnectedException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    // Subtitle Search / Swap Modal
+    private async Task OpenSubtitleSearchModalAsync(string languageCode, int? replaceTrackId)
+    {
+        _subSearchLang = languageCode;
+        _swapTrackId = replaceTrackId;
+        _subCandidates = [];
+        _subModalError = null;
+        _showSubModal = true;
+        _searchingSubs = true;
+
+        try
+        {
+            var found = await SubtitleWorkflow.SearchProvidersAsync(Id, languageCode);
+            _subCandidates = found.ToList();
+        }
+        catch (Exception ex)
+        {
+            _subModalError = ex.Message;
+        }
+        finally
+        {
+            _searchingSubs = false;
+        }
+    }
+
+    private async Task DownloadSubtitleCandidateAsync(SubtitleSearchResult candidate)
+    {
+        _downloadingSub = true;
+        _subModalError = null;
+        try
+        {
+            var track = await SubtitleWorkflow.DownloadAndAttachSubtitleAsync(Id, candidate, _swapTrackId);
+            _showSubModal = false;
+            _selectedPreviewSubId = track.Id;
+            _previewManualOffsetMs = 0;
+            await LoadMovieAsync(reloadPlayerTrack: true);
+            _statusMessage = $"Downloaded {track.LanguageName} subtitle from {candidate.ProviderDisplayName} (converted to UTF-8).";
+            _statusError = false;
+        }
+        catch (Exception ex)
+        {
+            _subModalError = $"Download failed: {ex.Message}";
+        }
+        finally
+        {
+            _downloadingSub = false;
+        }
+    }
+
+    private void CloseSubModal() => _showSubModal = false;
+
+    // TMDB Poster Modal
+    private async Task OpenPosterModalAsync()
+    {
+        if (_movie is null) return;
+        _posterSearchQuery = _movie.Title;
+        _posterSearchYear = _movie.Year;
+        _tmdbMatches = [];
+        _tmdbPosters = [];
+        _selectedTmdbMovie = null;
+        _showPosterModal = true;
+
+        if (_settings.TmdbEnabled && !string.IsNullOrWhiteSpace(_settings.TmdbReadAccessToken))
+        {
+            if (_movie.TmdbId is > 0)
+            {
+                var details = await TmdbClient.GetMovieDetailsAsync(_settings.TmdbReadAccessToken, _movie.TmdbId.Value);
+                if (details is not null)
+                {
+                    await LoadPostersForTmdbMovieAsync(details);
+                    return;
+                }
+            }
+            await SearchTmdbMoviesAsync();
+        }
+    }
+
+    private async Task SearchTmdbMoviesAsync()
+    {
+        _searchingPosters = true;
+        _selectedTmdbMovie = null;
+        _tmdbPosters = [];
+        try
+        {
+            var matches = await TmdbClient.SearchMoviesAsync(_settings.TmdbReadAccessToken, _posterSearchQuery, _posterSearchYear);
+            _tmdbMatches = matches.ToList();
+        }
+        finally
+        {
+            _searchingPosters = false;
+        }
+    }
+
+    private async Task LoadPostersForTmdbMovieAsync(TmdbMovieMatch match)
+    {
+        _searchingPosters = true;
+        try
+        {
+            var fullDetails = await TmdbClient.GetMovieDetailsAsync(_settings.TmdbReadAccessToken, match.TmdbId) ?? match;
+            _selectedTmdbMovie = fullDetails;
+            var posters = await TmdbClient.GetMoviePostersAsync(_settings.TmdbReadAccessToken, match.TmdbId);
+            _tmdbPosters = posters.ToList();
+
+            if (_tmdbPosters.Count == 0 && !string.IsNullOrWhiteSpace(fullDetails.PosterPath))
+            {
+                _tmdbPosters.Add(new TmdbPosterOption(
+                    fullDetails.PosterPath,
+                    $"https://image.tmdb.org/t/p/w342{fullDetails.PosterPath}",
+                    $"https://image.tmdb.org/t/p/w780{fullDetails.PosterPath}",
+                    780, 1170, "en", fullDetails.Rating));
+            }
+        }
+        finally
+        {
+            _searchingPosters = false;
+        }
+    }
+
+    private async Task ApplySelectedPosterAsync(TmdbMovieMatch movieMatch, string posterRemotePath)
+    {
+        var ok = await MovieQueries.OverrideMoviePosterFromTmdbAsync(Id, movieMatch, posterRemotePath);
+        _showPosterModal = false;
+        await LoadMovieAsync();
+        _statusMessage = ok
+            ? "Poster downloaded and cached from TMDB. Compile MKV to embed it as cover.jpg."
+            : "Failed to download selected TMDB poster.";
+        _statusError = !ok;
+    }
+
+    private void ClosePosterModal() => _showPosterModal = false;
+
+    private static string GetPosterBadgeClass(PosterStatus status) => status switch
+    {
+        PosterStatus.Embedded => "embedded",
+        PosterStatus.TmdbCached => "tmdb",
+        _ => "none"
+    };
+
+    private static string GetPosterBadgeLabel(PosterStatus status) => status switch
+    {
+        PosterStatus.Embedded => "Embedded in MKV",
+        PosterStatus.TmdbCached => "TMDB Fetch (Not Embedded)",
+        _ => "No Poster"
+    };
+
+    private static string GetSyncBadgeClass(SubtitleSyncState state) => state switch
+    {
+        SubtitleSyncState.Synced => "tag-ok",
+        SubtitleSyncState.NeedsSync => "tag-warn",
+        SubtitleSyncState.SyncFailed => "tag-missing",
+        _ => "tag-neutral"
+    };
+
+    public void Dispose()
+    {
+        ProgressNotifier.OnProgress -= HandleJobProgress;
+        _ = MediaStreamRegistry.ReleaseMovieStreamsAsync(Id);
+    }
+}

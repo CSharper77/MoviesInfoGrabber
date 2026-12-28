@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+**/.vs/
+**/.git/
+**/.gitignore
+**/TestResults/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+data/
+movies/
+*.user
+*.suo

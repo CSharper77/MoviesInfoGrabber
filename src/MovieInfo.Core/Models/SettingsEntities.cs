@@ -1,0 +1,71 @@
+namespace MovieInfo.Core.Models;
+
+public class AppSettings
+{
+    public int Id { get; set; } = 1;
+
+    // Ignore rules for library scanning
+    public string IgnoredFoldersCsv { get; set; } = "Sample,Extras,Featurettes,@eaDir,#recycle";
+    public int MinimumFileSizeMb { get; set; } = 50;
+
+    // TMDB Configuration
+    public bool TmdbEnabled { get; set; } = false;
+    public string TmdbReadAccessToken { get; set; } = string.Empty;
+
+    // Subtitle Preferences
+    public string DefaultSubtitleLanguageCode { get; set; } = "en";
+    public bool AutoConvertEncodingToUtf8 { get; set; } = true;
+
+    // Sync & MKV Build Preferences
+    public SyncEnginePreference DefaultSyncEngine { get; set; } = SyncEnginePreference.Alass;
+    public bool KeepOriginalBackup { get; set; } = false;
+    public bool DeleteLooseSrtAfterMux { get; set; } = true;
+
+    // Optional CLI overrides (empty = resolve from PATH)
+    public string FfmpegPath { get; set; } = "ffmpeg";
+    public string FfprobePath { get; set; } = "ffprobe";
+    public string MkvMergePath { get; set; } = "mkvmerge";
+    public string AlassPath { get; set; } = "alass";
+    public string FfsubsyncPath { get; set; } = "ffsubsync";
+
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public List<string> GetIgnoredFolderList() =>
+        IgnoredFoldersCsv
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+}
+
+public class MediaLibraryPath
+{
+    public int Id { get; set; }
+    public string Path { get; set; } = string.Empty;
+    public string Label { get; set; } = string.Empty;
+    public bool RecursiveScan { get; set; } = true;
+    public bool Enabled { get; set; } = true;
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public class SubtitleProviderConfig
+{
+    public int Id { get; set; }
+    public string ProviderKey { get; set; } = string.Empty; // "opensubtitles", "subdl", "subsource"
+    public string DisplayName { get; set; } = string.Empty;
+    public bool Enabled { get; set; }
+    public int Priority { get; set; }
+    public string ApiKey { get; set; } = string.Empty;
+    public string Username { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+    public string BaseUrlOverride { get; set; } = string.Empty;
+}
+
+public class RequiredLanguage
+{
+    public int Id { get; set; }
+    public string Code { get; set; } = string.Empty; // ISO-639-1 e.g. "en", "fr", "ar"
+    public string Name { get; set; } = string.Empty;
+    public bool Enabled { get; set; } = true;
+    public int SortOrder { get; set; }
+}

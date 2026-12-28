@@ -1,0 +1,156 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using MovieInfo.Core.Interfaces;
+using MovieInfo.Core.Models;
+using MovieInfo.Infrastructure.Data;
+
+namespace MovieInfo.Infrastructure.Services;
+
+public class BackgroundJobWorker(
+    BackgroundJobQueue jobQueue,
+    IJobProgressNotifier notifier,
+    IServiceScopeFactory scopeFactory,
+    ILogger<BackgroundJobWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        logger.LogInformation("MovieInfo BackgroundJobWorker started.");
+
+        await foreach (var job in jobQueue.DequeueAllAsync(stoppingToken))
+        {
+            try
+            {
+                await ExecuteSingleJobAsync(job, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Unhandled exception in background job {JobId} ({JobType})", job.JobId, job.JobType);
+                await ReportAsync(job, BackgroundJobStatus.Failed, 100, $"Error: {ex.Message}", stoppingToken);
+            }
+        }
+    }
+
+    private async Task ExecuteSingleJobAsync(BackgroundJobRequest job, CancellationToken ct)
+    {
+        using var scope = scopeFactory.CreateScope();
+        await ReportAsync(job, BackgroundJobStatus.Running, 2, "Starting...", ct);
+
+        switch (job.JobType)
+        {
+            case BackgroundJobType.LibraryScan:
+            {
+                var scanner = scope.ServiceProvider.GetRequiredService<ILibraryScanner>();
+                var progress = new Progress<(int Percent, string Message)>(p =>
+                    _ = ReportAsync(job, BackgroundJobStatus.Running, p.Percent, p.Message, ct));
+                await scanner.ScanAllLibrariesAsync(job.JobId, progress, ct);
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, "Library scan finished.", ct);
+                break;
+            }
+
+            case BackgroundJobType.MovieInspect when job.MovieId is > 0:
+            {
+                var scanner = scope.ServiceProvider.GetRequiredService<ILibraryScanner>();
+                await scanner.InspectMovieAsync(job.MovieId.Value, fetchTmdbIfMissing: true, ct);
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, "Movie inspection completed.", ct);
+                break;
+            }
+
+            case BackgroundJobType.SubtitleFetch when job.MovieId is > 0:
+            {
+                var workflow = scope.ServiceProvider.GetRequiredService<ISubtitleWorkflowService>();
+                var progress = new Progress<(int Percent, string Message)>(p =>
+                    _ = ReportAsync(job, BackgroundJobStatus.Running, p.Percent, p.Message, ct));
+                var count = await workflow.FetchMissingSubtitlesAsync(job.MovieId.Value, progress, ct);
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, $"Fetched {count} missing subtitle track(s).", ct);
+                break;
+            }
+
+            case BackgroundJobType.SubtitleSync when job.MovieId is > 0 && job.SubtitleTrackId is > 0:
+            {
+                var syncer = scope.ServiceProvider.GetRequiredService<ISubtitleSyncCoordinator>();
+                var progress = new Progress<string>(msg =>
+                    _ = ReportAsync(job, BackgroundJobStatus.Running, 50, msg, ct));
+                var result = await syncer.SyncSubtitleTrackAsync(
+                    job.MovieId.Value,
+                    job.SubtitleTrackId.Value,
+                    job.SyncEngineOverride,
+                    progress,
+                    ct);
+
+                if (result.Success)
+                    await ReportAsync(job, BackgroundJobStatus.Completed, 100, result.Message, ct);
+                else
+                    await ReportAsync(job, BackgroundJobStatus.Failed, 100, result.Message, ct);
+                break;
+            }
+
+            case BackgroundJobType.MkvCompile when job.MuxRequest is not null:
+            {
+                var muxer = scope.ServiceProvider.GetRequiredService<IMkvMuxer>();
+                var scanner = scope.ServiceProvider.GetRequiredService<ILibraryScanner>();
+                var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<MovieInfoDbContext>>();
+
+                var lastPct = 5;
+                var pctProg = new Progress<int>(p => lastPct = p);
+                var msgProg = new Progress<string>(msg =>
+                    _ = ReportAsync(job, BackgroundJobStatus.Running, lastPct, msg, ct));
+
+                var result = await muxer.BuildAndReplaceAsync(job.MuxRequest, pctProg, msgProg, ct);
+                if (!result.Success || string.IsNullOrWhiteSpace(result.OutputFilePath))
+                {
+                    await ReportAsync(job, BackgroundJobStatus.Failed, 100, result.Message, ct);
+                    break;
+                }
+
+                // Update movie FilePath (in case container upgraded from .mp4/.avi -> .mkv) and re-inspect
+                await using (var db = await dbFactory.CreateDbContextAsync(ct))
+                {
+                    var movie = await db.Movies.FirstOrDefaultAsync(m => m.Id == job.MuxRequest.MovieId, ct);
+                    if (movie is not null)
+                    {
+                        movie.FilePath = result.OutputFilePath;
+                        movie.FileName = Path.GetFileName(result.OutputFilePath);
+                        movie.Container = "mkv";
+                        movie.LastMuxedAtUtc = DateTime.UtcNow;
+                        await db.SaveChangesAsync(ct);
+                    }
+                }
+
+                await scanner.InspectMovieAsync(job.MuxRequest.MovieId, fetchTmdbIfMissing: false, ct);
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, result.Message, ct);
+                break;
+            }
+
+            default:
+                await ReportAsync(job, BackgroundJobStatus.Failed, 100, "Invalid job payload.", ct);
+                break;
+        }
+    }
+
+    private async Task ReportAsync(
+        BackgroundJobRequest job,
+        BackgroundJobStatus status,
+        int percent,
+        string message,
+        CancellationToken ct)
+    {
+        var update = new JobProgressUpdate(
+            job.JobId,
+            job.JobType,
+            status,
+            job.MovieId,
+            job.Title,
+            message,
+            Math.Clamp(percent, 0, 100),
+            DateTime.UtcNow);
+
+        jobQueue.UpdateState(update);
+        await notifier.NotifyAsync(update, ct);
+    }
+}

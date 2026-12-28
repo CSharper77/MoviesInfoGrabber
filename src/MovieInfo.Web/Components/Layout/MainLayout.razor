@@ -1,0 +1,81 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject IJobProgressNotifier ProgressNotifier
+@inject IBackgroundJobQueue JobQueue
+
+<header class="top-nav">
+    <a href="/" class="brand">
+        <span class="brand-icon">&#9654;</span>
+        <span>MovieInfo</span>
+    </a>
+
+    <nav class="nav-links">
+        <NavLink class="nav-link" href="/" Match="NavLinkMatch.All">Movies Dashboard</NavLink>
+        <NavLink class="nav-link" href="/settings">Settings</NavLink>
+    </nav>
+</header>
+
+@if (_latestJob is not null && _showBanner)
+{
+    <div class="job-banner">
+        <div class="job-banner-inner">
+            <span class="tag @GetJobBadgeClass(_latestJob.Status)">@_latestJob.Status</span>
+            <span class="job-banner-title">@_latestJob.Title</span>
+            <span class="job-banner-msg">@_latestJob.Message</span>
+            <div class="progress-track">
+                <div class="progress-fill @(_latestJob.Status == BackgroundJobStatus.Failed ? "failed" : "")"
+                     style="width: @(_latestJob.ProgressPercent)%"></div>
+            </div>
+            <span style="font-size: 0.8rem; color: var(--text-secondary); min-width: 36px; text-align: right;">
+                @_latestJob.ProgressPercent%
+            </span>
+            @if (_latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+            {
+                <button class="btn btn-secondary btn-sm" @onclick="() => _showBanner = false">Dismiss</button>
+            }
+        </div>
+    </div>
+}
+
+<main class="page-shell">
+    @Body
+</main>
+
+@code {
+    private JobProgressUpdate? _latestJob;
+    private bool _showBanner;
+
+    protected override void OnInitialized()
+    {
+        var active = JobQueue.GetRecentJobs()
+            .FirstOrDefault(j => j.Status is BackgroundJobStatus.Running or BackgroundJobStatus.Queued);
+        if (active is not null)
+        {
+            _latestJob = active;
+            _showBanner = true;
+        }
+
+        ProgressNotifier.OnProgress += HandleProgress;
+    }
+
+    private void HandleProgress(JobProgressUpdate update)
+    {
+        _latestJob = update;
+        _showBanner = true;
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private static string GetJobBadgeClass(BackgroundJobStatus status) => status switch
+    {
+        BackgroundJobStatus.Running => "tag-info",
+        BackgroundJobStatus.Queued => "tag-warn",
+        BackgroundJobStatus.Completed => "tag-ok",
+        BackgroundJobStatus.Failed => "tag-missing",
+        _ => "tag-neutral"
+    };
+
+    public void Dispose()
+    {
+        ProgressNotifier.OnProgress -= HandleProgress;
+    }
+}

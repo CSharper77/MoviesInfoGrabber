@@ -1,0 +1,550 @@
+@page "/settings"
+@inject ISettingsService SettingsService
+@inject ITmdbClient TmdbClient
+@inject IEnumerable<ISubtitleProvider> SubtitleProviders
+
+<PageTitle>Settings — MovieInfo</PageTitle>
+
+<div class="page-header">
+    <div>
+        <h1>Settings</h1>
+        <p class="subtitle-muted">All settings are persisted directly in SQLite — changes take effect immediately without restarting.</p>
+    </div>
+    <button class="btn btn-primary" disabled="@_saving" @onclick="SaveAllSettingsAsync">
+        @(_saving ? "Saving..." : "Save All Settings")
+    </button>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_globalBanner))
+{
+    <div class="alert @(_globalBannerError ? "alert-danger" : "alert-success")" style="margin-bottom: 1rem;">
+        @_globalBanner
+    </div>
+}
+
+<!-- 1. Media Library Paths -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>1. Media Library Paths &amp; Scan Rules</h2>
+    </div>
+
+    @if (_libraryPaths.Count > 0)
+    {
+        <table class="data-table" style="margin-bottom: 1rem;">
+            <thead>
+                <tr>
+                    <th>Label</th>
+                    <th>Folder Path</th>
+                    <th>Recursive</th>
+                    <th>Enabled</th>
+                    <th style="text-align:right;">Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var lib in _libraryPaths)
+                {
+                    <tr>
+                        <td><strong>@lib.Label</strong></td>
+                        <td><span class="mono-path">@lib.Path</span></td>
+                        <td>
+                            <input type="checkbox" checked="@lib.RecursiveScan"
+                                   @onchange="async e => { lib.RecursiveScan = (bool)(e.Value ?? true); await UpdateLibraryPathAsync(lib); }" />
+                        </td>
+                        <td>
+                            <input type="checkbox" checked="@lib.Enabled"
+                                   @onchange="async e => { lib.Enabled = (bool)(e.Value ?? true); await UpdateLibraryPathAsync(lib); }" />
+                        </td>
+                        <td style="text-align:right; white-space:nowrap;">
+                            <button class="btn btn-secondary btn-sm" @onclick="() => TestExistingPathAsync(lib)">Test Path</button>
+                            <button class="btn btn-danger btn-sm" @onclick="() => DeleteLibraryPathAsync(lib.Id)">Remove</button>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    }
+
+    <div style="display:grid; grid-template-columns: 180px 1fr auto auto auto; gap:0.65rem; align-items:end; margin-bottom:0.75rem;">
+        <div class="form-field" style="margin:0;">
+            <label>Label</label>
+            <input class="input" placeholder="Movies" @bind="_newPathLabel" />
+        </div>
+        <div class="form-field" style="margin:0;">
+            <label>Root Folder Path</label>
+            <input class="input" placeholder="/movies or E:\Movies" @bind="_newPathFolder" />
+        </div>
+        <label class="checkbox-row" style="padding-bottom: 0.45rem;">
+            <input type="checkbox" @bind="_newPathRecursive" />
+            <span>Recursive</span>
+        </label>
+        <button class="btn btn-secondary" @onclick="TestNewPathAsync">Test Path</button>
+        <button class="btn btn-primary" @onclick="AddLibraryPathAsync">Add Path</button>
+    </div>
+
+    @if (_pathTestResult is not null)
+    {
+        <div class="alert @(_pathTestResult.Exists && _pathTestResult.CanRead && _pathTestResult.CanWrite ? "alert-success" : "alert-warning")">
+            <strong>Path Check:</strong> @_pathTestResult.Message
+            (Exists: @(_pathTestResult.Exists ? "Yes" : "No") · Read: @(_pathTestResult.CanRead ? "OK" : "No") · Write: @(_pathTestResult.CanWrite ? "OK" : "No") · Videos: @_pathTestResult.VideoFileCount)
+        </div>
+    }
+
+    <div class="settings-grid" style="margin-top: 1.1rem;">
+        <div class="form-field">
+            <label>Ignored Folder Names (comma-separated)</label>
+            <input class="input" @bind="_settings.IgnoredFoldersCsv" />
+            <span class="form-hint">Subfolders matching these names are skipped during recursive scans (e.g. Sample, Extras, Featurettes, @@eaDir, #recycle).</span>
+        </div>
+        <div class="form-field">
+            <label>Minimum Video File Size (MB)</label>
+            <input class="input" type="number" min="0" max="10000" @bind="_settings.MinimumFileSizeMb" />
+            <span class="form-hint">Files smaller than this threshold are ignored (set 0 to include all sizes).</span>
+        </div>
+    </div>
+</section>
+
+<!-- 2. Third-Party APIs -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>2. Third-Party APIs (TMDB &amp; Subtitle Providers)</h2>
+    </div>
+
+    <!-- TMDB -->
+    <div class="provider-card">
+        <div class="provider-header">
+            <div style="display:flex; align-items:center; gap:0.75rem;">
+                <label class="checkbox-row">
+                    <input type="checkbox" @bind="_settings.TmdbEnabled" />
+                    <strong>TMDB (Poster &amp; IMDb Metadata)</strong>
+                </label>
+                <span class="tag @(_settings.TmdbEnabled ? "tag-ok" : "tag-neutral")">
+                    @(_settings.TmdbEnabled ? "Enabled" : "Disabled")
+                </span>
+            </div>
+            <button class="btn btn-secondary btn-sm" disabled="@_testingTmdb" @onclick="TestTmdbAsync">
+                @(_testingTmdb ? "Testing..." : "Test Connection")
+            </button>
+        </div>
+
+        <div class="form-field" style="margin-bottom:0.35rem;">
+            <label>TMDB v3 Read Access Token (Bearer)</label>
+            <input class="input" type="password" placeholder="eyJhbGciOiJIUzI1NiJ9..." @bind="_settings.TmdbReadAccessToken" />
+        </div>
+
+        @if (_tmdbTestResult is not null)
+        {
+            <div class="alert @(_tmdbTestResult.Success ? "alert-success" : "alert-danger")">
+                @_tmdbTestResult.Message
+            </div>
+        }
+    </div>
+
+    <!-- Subtitle Providers -->
+    <h3 style="font-size:0.95rem; margin: 1.1rem 0 0.65rem; color: var(--text-secondary);">Subtitle Providers (Queried in Priority Order)</h3>
+
+    @for (var i = 0; i < _providers.Count; i++)
+    {
+        var idx = i;
+        var provider = _providers[idx];
+        _providerTestResults.TryGetValue(provider.ProviderKey, out var testRes);
+
+        <div class="provider-card">
+            <div class="provider-header">
+                <div style="display:flex; align-items:center; gap:0.7rem; flex-wrap:wrap;">
+                    <span class="tag tag-info">#@(idx + 1)</span>
+                    <label class="checkbox-row">
+                        <input type="checkbox" @bind="provider.Enabled" />
+                        <strong>@provider.DisplayName</strong>
+                    </label>
+                    <span class="tag @(provider.Enabled ? "tag-ok" : "tag-neutral")">
+                        @(provider.Enabled ? "Enabled" : "Disabled")
+                    </span>
+                </div>
+
+                <div style="display:flex; align-items:center; gap:0.4rem;">
+                    <button class="btn btn-secondary btn-sm" disabled="@(idx == 0)" @onclick="() => MoveProvider(idx, -1)">&uarr; Up</button>
+                    <button class="btn btn-secondary btn-sm" disabled="@(idx == _providers.Count - 1)" @onclick="() => MoveProvider(idx, 1)">&darr; Down</button>
+                    <button class="btn btn-secondary btn-sm"
+                            disabled="@(_testingProviderKey == provider.ProviderKey)"
+                            @onclick="() => TestProviderAsync(provider)">
+                        @(_testingProviderKey == provider.ProviderKey ? "Testing..." : "Test Connection")
+                    </button>
+                </div>
+            </div>
+
+            <div class="settings-grid">
+                <div class="form-field" style="margin-bottom:0;">
+                    <label>API Key</label>
+                    <input class="input" type="password" placeholder="Enter API Key..." @bind="provider.ApiKey" />
+                </div>
+
+                @if (string.Equals(provider.ProviderKey, "opensubtitles", StringComparison.OrdinalIgnoreCase))
+                {
+                    <div class="form-field" style="margin-bottom:0;">
+                        <label>Username (optional, increases daily quota)</label>
+                        <input class="input" placeholder="OpenSubtitles username" @bind="provider.Username" />
+                    </div>
+                    <div class="form-field" style="margin-bottom:0;">
+                        <label>Password (optional)</label>
+                        <input class="input" type="password" placeholder="OpenSubtitles password" @bind="provider.Password" />
+                    </div>
+                }
+            </div>
+
+            @if (testRes is not null)
+            {
+                <div class="alert @(testRes.Success ? "alert-success" : "alert-danger")">
+                    @testRes.Message
+                    @if (!string.IsNullOrWhiteSpace(testRes.QuotaSummary))
+                    {
+                        <span> — <strong>@testRes.QuotaSummary</strong></span>
+                    }
+                </div>
+            }
+        </div>
+    }
+</section>
+
+<!-- 3. Required Subtitle Languages -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>3. Required Subtitle Languages &amp; Encoding</h2>
+    </div>
+
+    <div class="lang-chips">
+        @foreach (var lang in _requiredLanguages)
+        {
+            <div class="lang-chip @(lang.Enabled ? "enabled" : "")">
+                <label class="checkbox-row">
+                    <input type="checkbox" @bind="lang.Enabled" />
+                    <span><strong>@lang.Code.ToUpperInvariant()</strong> @lang.Name</span>
+                </label>
+                <button class="btn btn-danger btn-sm" style="padding:0.1rem 0.4rem;" title="Remove language"
+                        @onclick="() => RemoveLanguage(lang)">
+                    &times;
+                </button>
+            </div>
+        }
+    </div>
+
+    <div style="display:flex; gap:0.6rem; align-items:center; margin-bottom:1.1rem; flex-wrap:wrap;">
+        <select class="select" @bind="_selectedAddLanguageCode">
+            <option value="">+ Add language...</option>
+            @foreach (var def in LanguageCodes.All.Where(d => !_requiredLanguages.Any(r => r.Code.Equals(d.Iso1, StringComparison.OrdinalIgnoreCase))))
+            {
+                <option value="@def.Iso1">@def.Name (@def.Iso1.ToUpperInvariant())</option>
+            }
+        </select>
+        <button class="btn btn-secondary btn-sm" disabled="@string.IsNullOrWhiteSpace(_selectedAddLanguageCode)" @onclick="AddLanguage">
+            Add Language
+        </button>
+    </div>
+
+    <div class="settings-grid">
+        <div class="form-field">
+            <label>Default Subtitle Track When Muxing</label>
+            <select class="select" @bind="_settings.DefaultSubtitleLanguageCode">
+                @foreach (var lang in _requiredLanguages.Where(l => l.Enabled))
+                {
+                    <option value="@lang.Code">@lang.Name (@lang.Code.ToUpperInvariant())</option>
+                }
+            </select>
+            <span class="form-hint">Marked with MKV default-track flag during compilation.</span>
+        </div>
+
+        <div class="form-field" style="justify-content:center;">
+            <label class="checkbox-row">
+                <input type="checkbox" @bind="_settings.AutoConvertEncodingToUtf8" />
+                <span><strong>Auto-convert legacy encodings to UTF-8 on download</strong></span>
+            </label>
+            <span class="form-hint">Automatically detects and converts encodings like Windows-1256 (Arabic) or Windows-1252 to clean UTF-8 immediately.</span>
+        </div>
+    </div>
+</section>
+
+<!-- 4. Sync & MKV Build Preferences -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>4. Sync &amp; MKV Build Preferences</h2>
+    </div>
+
+    <div class="settings-grid">
+        <div class="form-field">
+            <label>Default Subtitle Sync Engine</label>
+            <select class="select" @bind="_settings.DefaultSyncEngine">
+                <option value="@SyncEnginePreference.Alass">alass (Fast, default)</option>
+                <option value="@SyncEnginePreference.Ffsubsync">ffsubsync (Speech VAD fallback)</option>
+                <option value="@SyncEnginePreference.Auto">Auto (alass first, fallback to ffsubsync)</option>
+            </select>
+        </div>
+
+        <div class="form-field">
+            <label>Safe Replace Behavior</label>
+            <div class="form-hint" style="margin-bottom:0.45rem;">
+                Always builds to a temporary <code>.mkv.tmp</code> and verifies streams with <code>mkvmerge</code> &amp; <code>ffprobe</code> before touching the original file.
+            </div>
+            <label class="checkbox-row" style="margin-bottom:0.45rem;">
+                <input type="checkbox" @bind="_settings.KeepOriginalBackup" />
+                <span>Keep original file as <code>.bak</code> after verified replacement</span>
+            </label>
+            <label class="checkbox-row">
+                <input type="checkbox" @bind="_settings.DeleteLooseSrtAfterMux" />
+                <span>Delete muxed loose <code>.srt</code> files after verified MKV replacement</span>
+            </label>
+        </div>
+    </div>
+
+    <details style="margin-top:0.75rem;">
+        <summary style="cursor:pointer; color: var(--text-secondary); font-weight:600; margin-bottom:0.75rem;">
+            Advanced: External CLI Binary Paths (auto-detected from PATH / WinGet / Program Files)
+        </summary>
+        <div class="settings-grid">
+            <div class="form-field">
+                <label>ffmpeg</label>
+                <input class="input" @bind="_settings.FfmpegPath" />
+            </div>
+            <div class="form-field">
+                <label>ffprobe</label>
+                <input class="input" @bind="_settings.FfprobePath" />
+            </div>
+            <div class="form-field">
+                <label>mkvmerge</label>
+                <input class="input" @bind="_settings.MkvMergePath" />
+            </div>
+            <div class="form-field">
+                <label>alass</label>
+                <input class="input" @bind="_settings.AlassPath" />
+            </div>
+            <div class="form-field">
+                <label>ffsubsync</label>
+                <input class="input" @bind="_settings.FfsubsyncPath" />
+            </div>
+        </div>
+
+        <div style="margin-top:0.5rem; display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" disabled="@_checkingTools" @onclick="CheckCliToolsAsync">
+                @(_checkingTools ? "Checking..." : "Check Tool Availability")
+            </button>
+            @foreach (var tool in _toolStatuses)
+            {
+                <span class="tag @(tool.Available ? "tag-ok" : "tag-missing")" title="@tool.ResolvedPath">
+                    @tool.Name: @(tool.Available ? "Found" : "Missing")
+                </span>
+            }
+        </div>
+    </details>
+
+    <div style="margin-top: 1rem; display:flex; justify-content:flex-end;">
+        <button class="btn btn-primary" disabled="@_saving" @onclick="SaveAllSettingsAsync">
+            @(_saving ? "Saving..." : "Save All Settings")
+        </button>
+    </div>
+</section>
+
+@code {
+    private AppSettings _settings = new();
+    private List<MediaLibraryPath> _libraryPaths = [];
+    private List<SubtitleProviderConfig> _providers = [];
+    private List<RequiredLanguage> _requiredLanguages = [];
+
+    private string _newPathLabel = "Movies";
+    private string _newPathFolder = string.Empty;
+    private bool _newPathRecursive = true;
+    private string _selectedAddLanguageCode = string.Empty;
+
+    private PathTestResult? _pathTestResult;
+    private ProviderTestResult? _tmdbTestResult;
+    private readonly Dictionary<string, ProviderTestResult> _providerTestResults = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool _saving;
+    private bool _testingTmdb;
+    private bool _checkingTools;
+    private string? _testingProviderKey;
+    private string? _globalBanner;
+    private bool _globalBannerError;
+    private List<(string Name, bool Available, string ResolvedPath)> _toolStatuses = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadAllAsync();
+    }
+
+    private async Task LoadAllAsync()
+    {
+        _settings = await SettingsService.GetAppSettingsAsync();
+        _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+        _providers = await SettingsService.GetSubtitleProvidersAsync();
+        _requiredLanguages = await SettingsService.GetRequiredLanguagesAsync();
+    }
+
+    private async Task SaveAllSettingsAsync()
+    {
+        _saving = true;
+        _globalBanner = null;
+        try
+        {
+            for (var i = 0; i < _providers.Count; i++)
+                _providers[i].Priority = i + 1;
+
+            for (var i = 0; i < _requiredLanguages.Count; i++)
+                _requiredLanguages[i].SortOrder = i + 1;
+
+            await SettingsService.SaveAppSettingsAsync(_settings);
+            await SettingsService.SaveSubtitleProvidersAsync(_providers);
+            await SettingsService.SaveRequiredLanguagesAsync(_requiredLanguages);
+
+            _globalBanner = "Settings saved to SQLite successfully.";
+            _globalBannerError = false;
+        }
+        catch (Exception ex)
+        {
+            _globalBanner = $"Failed to save settings: {ex.Message}";
+            _globalBannerError = true;
+        }
+        finally
+        {
+            _saving = false;
+        }
+    }
+
+    private async Task TestNewPathAsync()
+    {
+        await SettingsService.SaveAppSettingsAsync(_settings);
+        _pathTestResult = await SettingsService.TestLibraryPathAsync(_newPathFolder, _newPathRecursive);
+    }
+
+    private async Task TestExistingPathAsync(MediaLibraryPath lib)
+    {
+        await SettingsService.SaveAppSettingsAsync(_settings);
+        _pathTestResult = await SettingsService.TestLibraryPathAsync(lib.Path, lib.RecursiveScan);
+    }
+
+    private async Task AddLibraryPathAsync()
+    {
+        _globalBanner = null;
+        try
+        {
+            await SettingsService.AddOrUpdateLibraryPathAsync(new MediaLibraryPath
+            {
+                Label = _newPathLabel,
+                Path = _newPathFolder,
+                RecursiveScan = _newPathRecursive,
+                Enabled = true
+            });
+            _newPathFolder = string.Empty;
+            _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+            _globalBanner = "Library path added.";
+            _globalBannerError = false;
+        }
+        catch (Exception ex)
+        {
+            _globalBanner = ex.Message;
+            _globalBannerError = true;
+        }
+    }
+
+    private async Task UpdateLibraryPathAsync(MediaLibraryPath lib)
+    {
+        await SettingsService.AddOrUpdateLibraryPathAsync(lib);
+        _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+    }
+
+    private async Task DeleteLibraryPathAsync(int id)
+    {
+        await SettingsService.DeleteLibraryPathAsync(id);
+        _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+    }
+
+    private async Task TestTmdbAsync()
+    {
+        _testingTmdb = true;
+        _tmdbTestResult = null;
+        try
+        {
+            _tmdbTestResult = await TmdbClient.TestConnectionAsync(_settings.TmdbReadAccessToken);
+        }
+        finally
+        {
+            _testingTmdb = false;
+        }
+    }
+
+    private async Task TestProviderAsync(SubtitleProviderConfig config)
+    {
+        _testingProviderKey = config.ProviderKey;
+        try
+        {
+            var provider = SubtitleProviders.FirstOrDefault(p =>
+                string.Equals(p.ProviderKey, config.ProviderKey, StringComparison.OrdinalIgnoreCase));
+            if (provider is null)
+            {
+                _providerTestResults[config.ProviderKey] = new ProviderTestResult(false, "Provider implementation not registered.");
+                return;
+            }
+
+            _providerTestResults[config.ProviderKey] = await provider.TestConnectionAsync(config);
+        }
+        finally
+        {
+            _testingProviderKey = null;
+        }
+    }
+
+    private void MoveProvider(int index, int delta)
+    {
+        var target = index + delta;
+        if (target < 0 || target >= _providers.Count) return;
+        (_providers[index], _providers[target]) = (_providers[target], _providers[index]);
+        for (var i = 0; i < _providers.Count; i++)
+            _providers[i].Priority = i + 1;
+    }
+
+    private void AddLanguage()
+    {
+        if (string.IsNullOrWhiteSpace(_selectedAddLanguageCode)) return;
+        var code = LanguageCodes.NormalizeToIso1(_selectedAddLanguageCode);
+        if (_requiredLanguages.Any(l => l.Code.Equals(code, StringComparison.OrdinalIgnoreCase))) return;
+
+        _requiredLanguages.Add(new RequiredLanguage
+        {
+            Code = code,
+            Name = LanguageCodes.GetDisplayName(code),
+            Enabled = true,
+            SortOrder = _requiredLanguages.Count + 1
+        });
+        _selectedAddLanguageCode = string.Empty;
+    }
+
+    private void RemoveLanguage(RequiredLanguage lang)
+    {
+        _requiredLanguages.Remove(lang);
+    }
+
+    private async Task CheckCliToolsAsync()
+    {
+        _checkingTools = true;
+        _toolStatuses = [];
+        try
+        {
+            var checks = new (string Name, string Path, string Arg)[]
+            {
+                ("ffmpeg", _settings.FfmpegPath, "-version"),
+                ("ffprobe", _settings.FfprobePath, "-version"),
+                ("mkvmerge", _settings.MkvMergePath, "--version"),
+                ("alass", _settings.AlassPath, "--version"),
+                ("ffsubsync", _settings.FfsubsyncPath, "--version")
+            };
+
+            foreach (var (name, path, arg) in checks)
+            {
+                var resolved = MovieInfo.Infrastructure.External.ToolPathResolver.Resolve(path);
+                var ok = await MovieInfo.Infrastructure.External.ProcessRunner.IsExecutableAvailableAsync(resolved, arg);
+                _toolStatuses.Add((name, ok, resolved));
+            }
+        }
+        finally
+        {
+            _checkingTools = false;
+        }
+    }
+}
