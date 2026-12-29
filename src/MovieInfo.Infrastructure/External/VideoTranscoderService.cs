@@ -166,15 +166,17 @@ public class VideoTranscoderService(
         var ffmpeg = ToolPathResolver.Resolve(settings.FfmpegPath);
         var duration = Math.Max(10.0, request.DurationSeconds);
 
-        // Sample 3 short 2-second slices at 20%, 50%, and 80% of the movie
-        const double sliceSeconds = 2.0;
-        var samplePoints = duration >= 30
-            ? new[] { duration * 0.20, duration * 0.50, duration * 0.80 }
-            : new[] { Math.Max(0, duration * 0.30) };
+        // Sample 2 slices of 5 seconds at 30% and 70% of the movie (10s total).
+        // Using 5s slices + ffmpeg's own -progress speed= avoids skewing the estimate with CUDA/process startup & seek overhead.
+        const double sliceSeconds = 5.0;
+        var samplePoints = duration >= 40
+            ? new[] { duration * 0.30, duration * 0.70 }
+            : new[] { Math.Max(0, duration * 0.25) };
 
         long totalVideoBytes = 0;
         double totalSampledSeconds = 0;
-        double totalWallSeconds = 0;
+        double totalEncodeSeconds = 0;
+        var reportedSpeeds = new List<double>();
         var tempFiles = new List<string>();
 
         try
@@ -183,15 +185,45 @@ public class VideoTranscoderService(
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var startAt = Math.Floor(samplePoints[i]);
-                status?.Report($"Encoding sample slice {i + 1}/{samplePoints.Length} at {FormatHelper.FormatDuration(startAt)}...");
+                status?.Report($"Benchmarking sample {i + 1}/{samplePoints.Length} (5s at {FormatHelper.FormatDuration(startAt)}) using {request.VideoCodec}...");
 
                 var sliceOut = Path.Combine(dataPaths.TempDirectory, $"est_{Guid.NewGuid():N}.mkv");
                 tempFiles.Add(sliceOut);
 
                 var args = BuildSampleSliceArguments(request, startAt, sliceSeconds, sliceOut);
-                var sw = Stopwatch.StartNew();
-                var res = await ProcessRunner.RunAsync(ffmpeg, args, cancellationToken: cancellationToken);
-                sw.Stop();
+                var procSw = Stopwatch.StartNew();
+                Stopwatch? encodeOnlySw = null;
+                double? lastSliceSpeed = null;
+                long lastOutTimeUs = 0;
+
+                var res = await ProcessRunner.RunAsync(
+                    ffmpeg,
+                    args,
+                    onStdOutLine: line =>
+                    {
+                        var eq = line.IndexOf('=');
+                        if (eq <= 0) return;
+                        var key = line[..eq].Trim();
+                        var val = line[(eq + 1)..].Trim();
+
+                        if (key == "out_time_us" && long.TryParse(val, out var us) && us > 0)
+                        {
+                            encodeOnlySw ??= Stopwatch.StartNew();
+                            lastOutTimeUs = us;
+                        }
+                        else if (key == "speed")
+                        {
+                            var cleaned = val.TrimEnd('x', 'X');
+                            if (double.TryParse(cleaned, NumberStyles.Float, CultureInfo.InvariantCulture, out var spd) && spd > 0.01)
+                            {
+                                lastSliceSpeed = spd;
+                            }
+                        }
+                    },
+                    cancellationToken: cancellationToken);
+
+                procSw.Stop();
+                encodeOnlySw?.Stop();
 
                 if (!res.StartedSuccessfully || res.ExitCode != 0 || !File.Exists(sliceOut))
                 {
@@ -203,21 +235,26 @@ public class VideoTranscoderService(
                 var fi = new FileInfo(sliceOut);
                 if (fi.Length > 0)
                 {
+                    var actualSliceSec = lastOutTimeUs > 500_000 ? lastOutTimeUs / 1_000_000.0 : sliceSeconds;
                     totalVideoBytes += fi.Length;
-                    totalSampledSeconds += sliceSeconds;
-                    totalWallSeconds += Math.Max(0.05, sw.Elapsed.TotalSeconds);
+                    totalSampledSeconds += actualSliceSec;
+                    totalEncodeSeconds += Math.Max(0.05, (encodeOnlySw ?? procSw).Elapsed.TotalSeconds);
+                    if (lastSliceSpeed is > 0.01)
+                        reportedSpeeds.Add(lastSliceSpeed.Value);
                 }
             }
 
-            if (totalSampledSeconds <= 0 || totalWallSeconds <= 0)
+            if (totalSampledSeconds <= 0 || totalEncodeSeconds <= 0)
             {
                 return new TranscodeEstimateResult(false, true, request.OriginalFileSizeBytes, 0, 0, null, null, 0,
                     "", "Sample slices produced no output.");
             }
 
             var measuredVideoKbps = (totalVideoBytes * 8.0) / (totalSampledSeconds * 1000.0);
-            // Adjust slight startup overhead of 3 separate ffmpeg spawns (~15% faster in continuous encode)
-            var measuredSpeed = (totalSampledSeconds / totalWallSeconds) * 1.15;
+            // Prefer ffmpeg's steady-state speed= (excludes startup & disk seek); fallback to encode-only timer
+            var measuredSpeed = reportedSpeeds.Count > 0
+                ? reportedSpeeds.Average()
+                : (totalSampledSeconds / totalEncodeSeconds);
             var estimatedEncodeSec = duration / Math.Max(0.05, measuredSpeed);
 
             var audioKbps = EstimateAudioTotalKbps(request.AudioMode, Math.Max(1, audioTrackCount));
@@ -226,9 +263,15 @@ public class VideoTranscoderService(
                 ? Math.Round((1.0 - (estimatedFinalBytes / (double)request.OriginalFileSizeBytes)) * 100.0, 1)
                 : 0;
 
-            var summary = $"Sampled {samplePoints.Length} scenes ({totalSampledSeconds:0}s total): ~{measuredVideoKbps:0} kbps video at ~{measuredSpeed:0.0}x speed on your hardware.";
-            logger.LogInformation("[Transcode:Estimate] Movie #{MovieId}: {Summary} EstSize={Size}, EstTime={Time}",
-                request.MovieId, summary, FormatHelper.FormatFileSize(estimatedFinalBytes), FormatHelper.FormatDuration(estimatedEncodeSec));
+            var decodeNote = request.VideoCodec == TranscodeVideoCodec.H264Nvenc &&
+                             !string.Equals(request.SourceVideoCodec, "h264", StringComparison.OrdinalIgnoreCase)
+                ? $" (Note: {request.SourceVideoCodec?.ToUpperInvariant() ?? "source"} decoded on CPU + encoded on NVIDIA GPU)"
+                : "";
+
+            var summary = $"Sampled {samplePoints.Length} scenes ({totalSampledSeconds:0}s total) using {request.VideoCodec}: ~{measuredVideoKbps:0} kbps video at ~{measuredSpeed:0.00}x speed.{decodeNote}";
+            logger.LogInformation("[Transcode:Estimate] Movie #{MovieId} (Source={SrcCodec}, Target={TargetCodec}): {Summary} EstSize={Size}, EstTime={Time}",
+                request.MovieId, request.SourceVideoCodec ?? "?", request.VideoCodec, summary,
+                FormatHelper.FormatFileSize(estimatedFinalBytes), FormatHelper.FormatDuration(estimatedEncodeSec));
 
             return new TranscodeEstimateResult(
                 Success: true,
@@ -260,6 +303,8 @@ public class VideoTranscoderService(
         {
             "-hide_banner",
             "-loglevel", "error",
+            "-progress", "pipe:1",
+            "-nostats",
             "-y",
             "-threads", "0"
         };
@@ -397,6 +442,8 @@ public class VideoTranscoderService(
 
         if (maxWidth > 0)
         {
+            args.Add("-sws_flags");
+            args.Add("bilinear");
             args.Add("-vf");
             args.Add($"scale=min({maxWidth}\\,iw):-2,format=yuv420p");
         }
