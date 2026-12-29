@@ -32,6 +32,37 @@ public static class FormatHelper
         return "SD";
     }
 
+    public static string FormatVideoCodec(string? codec)
+    {
+        if (string.IsNullOrWhiteSpace(codec))
+            return "Unknown";
+
+        return codec.Trim().ToLowerInvariant() switch
+        {
+            "h264" or "avc" or "avc1" or "x264" => "H.264",
+            "hevc" or "h265" or "hev1" or "hvc1" or "x265" => "HEVC",
+            "av1" or "av01" => "AV1",
+            "vp9" => "VP9",
+            "vp8" => "VP8",
+            "mpeg4" or "xvid" or "divx" => "MPEG-4",
+            "mpeg2video" or "mpeg2" => "MPEG-2",
+            "vc1" => "VC-1",
+            var other => other.ToUpperInvariant()
+        };
+    }
+
+    public static string FormatResolutionDimensions(int? width, int? height, string? resolutionLabel = null)
+    {
+        var label = !string.IsNullOrWhiteSpace(resolutionLabel)
+            ? resolutionLabel
+            : (width is > 0 || height is > 0 ? GetResolutionLabel(width, height) : null);
+
+        if (width is > 0 && height is > 0)
+            return !string.IsNullOrWhiteSpace(label) ? $"{label} ({width}×{height})" : $"{width}×{height}";
+
+        return label ?? "Unknown";
+    }
+
     public static string FormatDuration(double? seconds)
     {
         if (seconds is null || seconds <= 0)

@@ -146,6 +146,73 @@ public class MediaAndMuxerTests
     }
 
     [Fact]
+    public void MkvMergeMuxer_DetectsInPlacePropEditEligibilityAndBuildsArguments()
+    {
+        var inspection = new MediaInspectionResult(
+            Success: true,
+            Error: null,
+            DurationSeconds: 7200,
+            VideoStreams: [new InspectedVideoStream(0, "h264", null, 1920, 1080, "24 fps", "yuv420p", null, true)],
+            AudioStreams: [new InspectedAudioStream(1, "aac", "en", 2, "stereo", null, true)],
+            SubtitleStreams:
+            [
+                new InspectedSubtitleStream(2, 0, "subrip", "en", "English", true, false),
+                new InspectedSubtitleStream(3, 1, "subrip", "ar", "Arabic", false, false)
+            ],
+            CoverAttachment: new InspectedAttachmentStream(4, "old_poster.png", "image/png", MkvAttachmentId: 1));
+
+        // Poster-only + flag change on existing MKV -> eligible for instant mkvpropedit
+        var fastReq = new MkvMuxRequest(
+            MovieId: 1,
+            SourceMediaPath: "/movies/Dune.mkv",
+            CoverImagePath: "/data/posters/movie_1.jpg",
+            KeepEmbeddedSubtitleStreamIndices: [2, 3],
+            ExternalSubtitles: [],
+            DefaultSubtitleLanguageCode: "ar",
+            KeepOriginalBackup: false,
+            DeleteLooseSrtAfterMux: true,
+            EmbeddedSubtitles:
+            [
+                new MkvMuxSubtitleInput(true, 2, null, "en", "English", IsDefault: false, IsForced: false),
+                new MkvMuxSubtitleInput(true, 3, null, "ar", "Arabic", IsDefault: true, IsForced: false)
+            ]);
+
+        Assert.True(MkvMergeMuxer.CanUseInPlacePropEdit(fastReq, inspection));
+
+        var propArgs = MkvMergeMuxer.BuildMkvPropEditArguments(
+            "/movies/Dune.mkv",
+            "/data/posters/movie_1.jpg",
+            existingCoverAttachmentId: 1,
+            inspection,
+            fastReq);
+
+        Assert.Equal("/movies/Dune.mkv", propArgs[0]);
+        Assert.Contains("--delete-attachment", propArgs);
+        Assert.Contains("1", propArgs);
+        Assert.Contains("--add-attachment", propArgs);
+        Assert.Contains("cover.jpg", propArgs);
+        Assert.Contains("track:s1", propArgs);
+        Assert.Contains("flag-default=0", propArgs);
+        Assert.Contains("track:s2", propArgs);
+        Assert.Contains("flag-default=1", propArgs);
+
+        // Adding an external .srt -> NOT eligible (must use full mkvmerge)
+        var withExternal = fastReq with
+        {
+            ExternalSubtitles = [new MkvMuxSubtitleInput(false, null, "/movies/Dune.fr.srt", "fr", "French", false, false)]
+        };
+        Assert.False(MkvMergeMuxer.CanUseInPlacePropEdit(withExternal, inspection));
+
+        // Removing an embedded subtitle -> NOT eligible
+        var removedSub = fastReq with { KeepEmbeddedSubtitleStreamIndices = [2] };
+        Assert.False(MkvMergeMuxer.CanUseInPlacePropEdit(removedSub, inspection));
+
+        // Non-MKV container -> NOT eligible
+        var mp4Req = fastReq with { SourceMediaPath = "/movies/Dune.mp4" };
+        Assert.False(MkvMergeMuxer.CanUseInPlacePropEdit(mp4Req, inspection));
+    }
+
+    [Fact]
     public async Task OpenSubtitlesHasher_ComputesDeterministic16CharHexHash()
     {
         var buffer = new byte[200_000];
@@ -188,5 +255,159 @@ public class MediaAndMuxerTests
         {
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void VideoTranscoderService_BuildsNvencArgumentsWithFreshCoverAndMetadata()
+    {
+        var h264Req = new VideoTranscodeRequest(
+            MovieId: 7,
+            SourceMediaPath: "/movies/Dune.mkv",
+            SourceVideoCodec: "h264",
+            DurationSeconds: 7200,
+            OriginalFileSizeBytes: 12_000_000_000,
+            TargetResolution: TranscodeResolution.P1080,
+            VideoCodec: TranscodeVideoCodec.H264Nvenc,
+            RateControlMode: TranscodeRateControlMode.ConstantQuality,
+            QualityValue: 22,
+            TargetBitrateKbps: 4500,
+            Preset: "medium",
+            AudioMode: TranscodeAudioMode.CopyOriginal,
+            ReplaceOriginal: true,
+            KeepOriginalBackup: false,
+            EmbedPosterIfAvailable: true,
+            HasEmbeddedCover: false,
+            CoverImagePath: "/data/posters/movie_7.jpg");
+
+        var args = VideoTranscoderService.BuildTranscodeArguments(h264Req, "/movies/Dune.tmp.mkv", "/data/posters/movie_7.jpg");
+
+        Assert.Contains("-hwaccel", args);
+        Assert.Contains("cuda", args);
+        Assert.Contains("h264_nvenc", args);
+        Assert.Contains("scale=min(1920\\,iw):-2,format=yuv420p", args);
+        Assert.Contains("0:v:0", args);
+        Assert.Contains("0:a?", args);
+        Assert.Contains("0:s?", args);
+        Assert.Contains("-map_chapters", args);
+        Assert.Contains("-map_metadata", args);
+        Assert.Contains("-attach", args);
+        Assert.Contains("filename=cover.jpg", args);
+        Assert.Contains("-c:a", args);
+        Assert.Contains("-c:s", args);
+
+        // HEVC source on Maxwell GPUs should NOT force -hwaccel cuda
+        var hevcSourceReq = h264Req with { SourceVideoCodec = "hevc" };
+        var hevcSourceArgs = VideoTranscoderService.BuildTranscodeArguments(hevcSourceReq, "/movies/Dune.tmp.mkv", null);
+        Assert.DoesNotContain("-hwaccel", hevcSourceArgs);
+        Assert.Contains("0:t?", hevcSourceArgs);
+        Assert.Contains("-c:t", hevcSourceArgs);
+    }
+
+    [Fact]
+    public void VideoTranscoderService_BuildsHevcCpuTargetBitrateAndAacAudio()
+    {
+        var req = new VideoTranscodeRequest(
+            MovieId: 9,
+            SourceMediaPath: "/movies/Arrival.mkv",
+            SourceVideoCodec: "hevc",
+            DurationSeconds: 6000,
+            OriginalFileSizeBytes: 10_000_000_000,
+            TargetResolution: TranscodeResolution.P720,
+            VideoCodec: TranscodeVideoCodec.HevcCpu,
+            RateControlMode: TranscodeRateControlMode.TargetBitrate,
+            QualityValue: 23,
+            TargetBitrateKbps: 3500,
+            Preset: "fast",
+            AudioMode: TranscodeAudioMode.AacStereo192,
+            ReplaceOriginal: false,
+            KeepOriginalBackup: false,
+            EmbedPosterIfAvailable: false,
+            HasEmbeddedCover: true,
+            CoverImagePath: null);
+
+        var args = VideoTranscoderService.BuildTranscodeArguments(req, "/movies/Arrival.720p.hevc.mkv", null);
+
+        Assert.Contains("libx265", args);
+        Assert.Contains("3500k", args);
+        Assert.Contains("scale=min(1280\\,iw):-2,format=yuv420p", args);
+        Assert.Contains("aac", args);
+        Assert.Contains("192k", args);
+        Assert.Contains("0:t?", args);
+    }
+
+    [Fact]
+    public void VideoTranscoderService_ComputeInstantEstimate_TargetBitrateMatchesFormula()
+    {
+        var svc = new VideoTranscoderService(null!, null!, null!, null!, null!);
+        var req = new VideoTranscodeRequest(
+            MovieId: 12,
+            SourceMediaPath: "/movies/4K.mkv",
+            SourceVideoCodec: "hevc",
+            DurationSeconds: 7200,
+            OriginalFileSizeBytes: 20_000_000_000,
+            TargetResolution: TranscodeResolution.P1080,
+            VideoCodec: TranscodeVideoCodec.H264Nvenc,
+            RateControlMode: TranscodeRateControlMode.TargetBitrate,
+            QualityValue: 23,
+            TargetBitrateKbps: 4000,
+            Preset: "medium",
+            AudioMode: TranscodeAudioMode.AacStereo192,
+            ReplaceOriginal: true,
+            KeepOriginalBackup: false,
+            EmbedPosterIfAvailable: false,
+            HasEmbeddedCover: true,
+            CoverImagePath: null);
+
+        var est = svc.ComputeInstantEstimate(req, audioTrackCount: 2);
+
+        Assert.True(est.Success);
+        Assert.False(est.IsSampleBased);
+        Assert.Equal(4000, est.EstimatedVideoBitrateKbps);
+        // (4000 + 2*192) kbps * 7200s / 8 * 1.015 ≈ 4.005 GB
+        var expectedBytes = (long)(((4000 + 384) * 1000.0 / 8.0) * 7200 * 1.015);
+        Assert.Equal(expectedBytes, est.EstimatedFinalSizeBytes);
+        Assert.True(est.EstimatedSavingsPercent > 75);
+    }
+
+    [Fact]
+    public async Task BackgroundJobQueue_TryCancelJob_MarksQueuedJobCancelledAndCancelsRunningCts()
+    {
+        var queue = new BackgroundJobQueue(new NoOpJobProgressNotifier(), Microsoft.Extensions.Logging.Abstractions.NullLogger<BackgroundJobQueue>.Instance);
+        var jobId = await queue.EnqueueAsync(new MovieInfo.Core.Interfaces.BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.VideoTranscode,
+            "Re-encode test",
+            MovieId: 5));
+
+        var cancelled = queue.TryCancelJob(jobId);
+
+        Assert.True(cancelled);
+        Assert.True(queue.IsJobCancelled(jobId));
+        var updated = queue.GetRecentJobs().Single(j => j.JobId == jobId);
+        Assert.Equal(BackgroundJobStatus.Cancelled, updated.Status);
+
+        // Also verify running job cancellation triggers its registered CancellationTokenSource
+        var runningId = await queue.EnqueueAsync(new MovieInfo.Core.Interfaces.BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.VideoTranscode,
+            "Running re-encode",
+            MovieId: 6));
+        using var cts = new CancellationTokenSource();
+        queue.RegisterRunningJobCts(runningId, cts);
+
+        Assert.True(queue.TryCancelJob(runningId));
+        Assert.True(cts.IsCancellationRequested);
+        queue.UnregisterRunningJobCts(runningId);
+    }
+
+    private sealed class NoOpJobProgressNotifier : MovieInfo.Core.Interfaces.IJobProgressNotifier
+    {
+        public event Action<JobProgressUpdate>? OnProgress
+        {
+            add { }
+            remove { }
+        }
+
+        public Task NotifyAsync(JobProgressUpdate update, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 }

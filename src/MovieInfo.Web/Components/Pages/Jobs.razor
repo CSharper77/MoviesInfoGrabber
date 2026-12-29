@@ -61,6 +61,7 @@
                         <th>Task</th>
                         <th>Progress</th>
                         <th>Updated</th>
+                        <th style="text-align:right;">Action</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -94,6 +95,9 @@
                             <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
                                 @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
                             </td>
+                            <td style="text-align:right;">
+                                <button type="button" class="btn btn-danger btn-sm" @onclick="() => CancelJob(job.JobId)">Cancel</button>
+                            </td>
                         </tr>
                     }
 
@@ -120,6 +124,9 @@
                             <td style="color:var(--text-muted); font-size:0.8rem;">Waiting...</td>
                             <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
                                 @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
+                            </td>
+                            <td style="text-align:right;">
+                                <button type="button" class="btn btn-danger btn-sm" @onclick="() => CancelJob(job.JobId)">Cancel</button>
                             </td>
                         </tr>
                     }
@@ -213,6 +220,12 @@
         _ = InvokeAsync(StateHasChanged);
     }
 
+    private void CancelJob(Guid jobId)
+    {
+        JobQueue.TryCancelJob(jobId);
+        RefreshJobs();
+    }
+
     private void ClearCompleted()
     {
         JobQueue.ClearCompletedJobs();
@@ -227,6 +240,7 @@
         BackgroundJobType.SubtitleSync => "Subtitle Sync",
         BackgroundJobType.MkvCompile => "MKV Compile",
         BackgroundJobType.PosterFetch => "Poster Fetch",
+        BackgroundJobType.VideoTranscode => "Re-Encode",
         _ => type.ToString()
     };
 

@@ -102,7 +102,8 @@ public record MkvMuxRequest(
     List<MkvMuxSubtitleInput> ExternalSubtitles,
     string DefaultSubtitleLanguageCode,
     bool KeepOriginalBackup,
-    bool DeleteLooseSrtAfterMux);
+    bool DeleteLooseSrtAfterMux,
+    List<MkvMuxSubtitleInput>? EmbeddedSubtitles = null);
 
 public record MkvMuxResult(
     bool Success,
@@ -145,3 +146,48 @@ public record DashboardSummary(
     int MissingSubtitlesCount,
     int MissingPostersCount,
     int NeedsMuxingCount);
+
+public record VideoTranscodeRequest(
+    int MovieId,
+    string SourceMediaPath,
+    double DurationSeconds,
+    long OriginalFileSizeBytes,
+    string? SourceVideoCodec,
+    string? CoverImagePath,
+    bool HasEmbeddedCover,
+    TranscodeResolution TargetResolution,
+    TranscodeVideoCodec VideoCodec,
+    TranscodeRateControlMode RateControlMode,
+    int QualityValue,          // CRF/CQ (16..34)
+    int TargetBitrateKbps,     // used when RateControlMode == TargetBitrate
+    string Preset,             // e.g. "p4", "medium", "fast", "slow"
+    TranscodeAudioMode AudioMode,
+    bool EmbedPosterIfAvailable,
+    bool ReplaceOriginal,
+    bool KeepOriginalBackup);
+
+public record TranscodeEstimateResult(
+    bool Success,
+    bool IsSampleBased,
+    long OriginalSizeBytes,
+    long EstimatedFinalSizeBytes,
+    double EstimatedSavingsPercent,
+    double? MeasuredSpeedFactor,
+    TimeSpan? EstimatedDuration,
+    double EstimatedVideoBitrateKbps,
+    string Summary,
+    string? Error = null);
+
+public record TranscodeCodecAvailability(
+    TranscodeVideoCodec Codec,
+    string DisplayName,
+    bool IsHardware,
+    bool Available,
+    string StatusNote);
+
+public record VideoTranscodeResult(
+    bool Success,
+    string? OutputFilePath,
+    long OutputFileSizeBytes,
+    string Message,
+    string? BackupFilePath = null);

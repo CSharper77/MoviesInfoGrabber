@@ -1,0 +1,536 @@
+@page "/transcode"
+@inject MovieQueryService MovieQueries
+@inject ISettingsService SettingsService
+@inject IVideoTranscoder Transcoder
+@inject IBackgroundJobQueue JobQueue
+@inject NavigationManager Nav
+@inject ILogger<Transcode> Logger
+
+<PageTitle>Re-Encode Studio — MovieInfo</PageTitle>
+
+<div class="page-header">
+    <div>
+        <h1>Re-Encode Studio (MKV)</h1>
+        <p class="subtitle-muted">Change video resolution or codec while keeping all audio tracks, subtitles, chapters, language tags, and embedded poster intact.</p>
+    </div>
+    <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+        <a class="btn btn-secondary" href="/jobs">View Jobs Queue</a>
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_bannerMessage))
+{
+    <div class="alert @(_bannerError ? "alert-danger" : "alert-success")" style="margin-bottom:1rem;">
+        @_bannerMessage
+        @if (!_bannerError)
+        {
+            <span> — <a href="/jobs" style="text-decoration:underline; font-weight:600;">Open Jobs Queue</a></span>
+        }
+    </div>
+}
+
+<!-- Hardware / Encoder Availability -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>Available Video Encoders</h2>
+        <button type="button" class="btn btn-secondary btn-sm" disabled="@_probingCodecs" @onclick="() => ProbeCodecsAsync(forceRefresh: true)">
+            @(_probingCodecs ? "Probing..." : "Re-probe Hardware")
+        </button>
+    </div>
+
+    <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+        @foreach (var c in _codecs)
+        {
+            <span class="tag @(c.Available ? (c.IsHardware ? "tag-ok" : "tag-info") : "tag-missing")" title="@c.StatusNote">
+                @c.DisplayName: @(c.Available ? c.StatusNote : c.StatusNote)
+            </span>
+        }
+    </div>
+</section>
+
+<!-- 1. Select Movie -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>1. Select Movie</h2>
+        <input class="input input-search"
+               type="search"
+               placeholder="Filter movies by title or year..."
+               @bind="_movieFilter"
+               @bind:event="oninput" />
+    </div>
+
+    @if (_allMovies.Count == 0)
+    {
+        <p class="subtitle-muted">No scanned movies found. Scan your library on the <a href="/" style="text-decoration:underline;">Movies Dashboard</a> first.</p>
+    }
+    else
+    {
+        <div class="form-field">
+            <label>Movie to Re-Encode</label>
+            <select class="select" value="@_selectedMovieId" @onchange="OnMovieSelectionChangedAsync">
+                <option value="0">— Select a movie —</option>
+                @foreach (var m in FilteredMovies)
+                {
+                    <option value="@m.Id">
+                        @m.Title @(m.Year is not null ? $"({m.Year})" : "") — @FormatHelper.FormatFileSize(m.FileSizeBytes) · @(m.ResolutionLabel ?? "?") · @(m.VideoCodec?.ToUpperInvariant() ?? "?")
+                    </option>
+                }
+            </select>
+        </div>
+
+        @if (_selectedMovie is not null)
+        {
+            <div class="compile-summary-box" style="margin-bottom:0;">
+                <div class="compile-item">
+                    <div class="compile-item-label">Current Video</div>
+                    <div><strong>@(_selectedMovie.ResolutionLabel ?? "Unknown") · @(_selectedMovie.VideoCodec?.ToUpperInvariant() ?? "?")</strong></div>
+                    <div class="form-hint">@(_selectedMovie.Width)x@(_selectedMovie.Height) · @FormatHelper.FormatDuration(_selectedMovie.DurationSeconds)</div>
+                </div>
+                <div class="compile-item">
+                    <div class="compile-item-label">Current Size</div>
+                    <div><strong>@FormatHelper.FormatFileSize(_selectedMovie.FileSizeBytes)</strong></div>
+                    <div class="form-hint">@_selectedMovie.Container.ToUpperInvariant() container</div>
+                </div>
+                <div class="compile-item">
+                    <div class="compile-item-label">Tracks Preserved</div>
+                    <div><strong>@_selectedMovie.AudioTracks.Count Audio · @_selectedMovie.SubtitleTracks.Count(s => s.SourceType == SubtitleSourceType.Embedded) Embedded Subs</strong></div>
+                    <div class="form-hint">Chapters &amp; ISO language tags preserved</div>
+                </div>
+                <div class="compile-item">
+                    <div class="compile-item-label">Poster Status</div>
+                    <div>
+                        @if (_selectedMovie.HasEmbeddedCover)
+                        {
+                            <span class="tag tag-ok">Embedded in MKV</span>
+                        }
+                        else if (_selectedMovie.HasAnyPoster)
+                        {
+                            <span class="tag tag-missing">TMDB Cached (Will Embed)</span>
+                        }
+                        else
+                        {
+                            <span class="tag tag-missing">No Poster</span>
+                        }
+                    </div>
+                </div>
+            </div>
+        }
+    }
+</section>
+
+@if (_selectedMovie is not null)
+{
+    <!-- 2. Output Encoding Options -->
+    <section class="panel">
+        <div class="panel-header">
+            <h2>2. Target Resolution, Codec &amp; Quality</h2>
+        </div>
+
+        <div class="settings-grid">
+            <div class="form-field">
+                <label>Target Resolution (never upscales)</label>
+                <select class="select" value="@_targetResolution" @onchange="OnResolutionChanged">
+                    <option value="@TranscodeResolution.Original">Keep Original (@(_selectedMovie.ResolutionLabel ?? "Original"))</option>
+                    <option value="@TranscodeResolution.P1080">1080p (Full HD — max 1920px wide)</option>
+                    <option value="@TranscodeResolution.P720">720p (HD — max 1280px wide)</option>
+                    <option value="@TranscodeResolution.P480">480p (SD — max 854px wide)</option>
+                </select>
+            </div>
+
+            <div class="form-field">
+                <label>Video Codec</label>
+                <select class="select" value="@_videoCodec" @onchange="OnCodecChanged">
+                    @foreach (var c in _codecs)
+                    {
+                        <option value="@c.Codec" disabled="@(!c.Available)">
+                            @c.DisplayName @(!c.Available ? $"({c.StatusNote})" : "")
+                        </option>
+                    }
+                </select>
+            </div>
+
+            <div class="form-field">
+                <label>Encoding Speed Preset</label>
+                <select class="select" value="@_preset" @onchange="OnPresetChanged">
+                    <option value="fast">Fast (Faster encode, slightly larger file)</option>
+                    <option value="medium">Balanced (Recommended)</option>
+                    <option value="slow">Slow (Better compression, takes longer)</option>
+                </select>
+            </div>
+
+            <div class="form-field">
+                <label>Audio Tracks</label>
+                <select class="select" value="@_audioMode" @onchange="OnAudioModeChanged">
+                    <option value="@TranscodeAudioMode.CopyOriginal">Copy All Original Audio Tracks (Lossless)</option>
+                    <option value="@TranscodeAudioMode.AacStereo192">Re-encode to AAC Stereo (192 kbps)</option>
+                    <option value="@TranscodeAudioMode.Eac3Surround384">Re-encode to EAC3 5.1 (384 kbps)</option>
+                </select>
+            </div>
+        </div>
+
+        <div class="settings-grid" style="margin-top:0.4rem;">
+            <div class="form-field">
+                <label>Rate Control Mode</label>
+                <select class="select" value="@_rateControlMode" @onchange="OnRateControlChanged">
+                    <option value="@TranscodeRateControlMode.ConstantQuality">Constant Quality (CRF / CQ — best quality per byte)</option>
+                    <option value="@TranscodeRateControlMode.TargetBitrate">Target Bitrate (kbps — exact predictable file size)</option>
+                </select>
+            </div>
+
+            @if (_rateControlMode == TranscodeRateControlMode.ConstantQuality)
+            {
+                <div class="form-field">
+                    <label>Quality (CRF / CQ: <strong>@_qualityValue</strong> — lower = higher quality &amp; larger file)</label>
+                    <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                        <input type="range" min="16" max="34" step="1" style="flex:1; min-width:140px; accent-color:var(--accent);"
+                               value="@_qualityValue" @oninput="OnQualityInput" />
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetQuality(19)">High (19)</button>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetQuality(23)">Balanced (23)</button>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetQuality(27)">Compact (27)</button>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <div class="form-field">
+                    <label>Target Video Bitrate (kbps)</label>
+                    <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                        <input class="input" type="number" min="400" max="40000" step="100" style="width:120px;"
+                               value="@_targetBitrateKbps" @oninput="OnBitrateInput" />
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(2000)">2,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(4000)">4,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(6000)">6,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(8000)">8,000k</button>
+                    </div>
+                </div>
+            }
+        </div>
+
+        <div class="settings-grid" style="margin-top:0.5rem; padding-top:0.85rem; border-top:1px solid var(--border-subtle);">
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Output File Behavior</label>
+                <select class="select" value="@(_replaceOriginal ? "replace" : "alongside")" @onchange="OnOutputBehaviorChanged">
+                    <option value="replace">Safe Replace Original (verify .mkv.tmp first, then swap)</option>
+                    <option value="alongside">Save as New File Alongside Original (keep both files)</option>
+                </select>
+            </div>
+
+            <div class="form-field" style="margin-bottom:0; justify-content:center; gap:0.45rem;">
+                @if (_replaceOriginal)
+                {
+                    <label class="checkbox-row">
+                        <input type="checkbox" @bind="_keepBackup" />
+                        <span>Keep original file as <code>.bak</code> after verified replacement</span>
+                    </label>
+                }
+                <div class="form-hint">
+                    All audio tracks, embedded subtitles, chapters, language tags, and poster cover are always preserved automatically.
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 3. Pre-Encode Size & Duration Estimate + Start -->
+    <section class="panel">
+        <div class="panel-header">
+            <h2>3. Estimated Size &amp; Encode Time</h2>
+            <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary" disabled="@_estimating" @onclick="RunSampleEstimateAsync">
+                    @(_estimating ? "Benchmarking Sample..." : "Quick Sample Estimate (~6s)")
+                </button>
+                <button type="button" class="btn btn-success" disabled="@_estimating" @onclick="QueueTranscodeJobAsync">
+                    &#9881; Start Re-Encode (Queue Job)
+                </button>
+            </div>
+        </div>
+
+        @if (_estimating && !string.IsNullOrWhiteSpace(_estimateProgressText))
+        {
+            <div class="alert alert-info" style="margin-top:0; margin-bottom:0.85rem;">
+                @_estimateProgressText
+            </div>
+        }
+
+        @if (_estimate is not null)
+        {
+            @if (!_estimate.Success)
+            {
+                <div class="alert alert-danger" style="margin-top:0;">@_estimate.Error</div>
+            }
+            else
+            {
+                <div class="compile-summary-box" style="margin-bottom:0.65rem;">
+                    <div class="compile-item">
+                        <div class="compile-item-label">
+                            @(_estimate.IsSampleBased ? "Projected Final Size (Sampled)" : "Estimated Final Size (Formula)")
+                        </div>
+                        <div style="font-size:1.15rem;">
+                            <strong>@FormatHelper.FormatFileSize(_estimate.EstimatedFinalSizeBytes)</strong>
+                            <span style="font-size:0.82rem; color:@(_estimate.EstimatedSavingsPercent >= 0 ? "#6ee7b7" : "#fca5a5"); margin-left:0.35rem;">
+                                (@(_estimate.EstimatedSavingsPercent >= 0 ? $"-{_estimate.EstimatedSavingsPercent:0.0}%" : $"+{Math.Abs(_estimate.EstimatedSavingsPercent):0.0}%"))
+                            </span>
+                        </div>
+                        <div class="form-hint">Original: @FormatHelper.FormatFileSize(_estimate.OriginalSizeBytes)</div>
+                    </div>
+
+                    <div class="compile-item">
+                        <div class="compile-item-label">Projected Video Bitrate</div>
+                        <div style="font-size:1.15rem;"><strong>~@_estimate.EstimatedVideoBitrateKbps.ToString("N0") kbps</strong></div>
+                        <div class="form-hint">Plus audio &amp; MKV container overhead</div>
+                    </div>
+
+                    <div class="compile-item">
+                        <div class="compile-item-label">Estimated Encode Duration</div>
+                        <div style="font-size:1.15rem;">
+                            @if (_estimate.EstimatedDuration is not null)
+                            {
+                                <strong>~@FormatHelper.FormatDuration(_estimate.EstimatedDuration.Value.TotalSeconds)</strong>
+                            }
+                            else
+                            {
+                                <span style="color:var(--text-muted);">Run Quick Sample</span>
+                            }
+                        </div>
+                        <div class="form-hint">
+                            @if (_estimate.MeasuredSpeedFactor is not null)
+                            {
+                                <span>Measured speed: <strong>@_estimate.MeasuredSpeedFactor.Value.ToString("0.0")x</strong> realtime on your hardware</span>
+                            }
+                            else
+                            {
+                                <span>Click <strong>Quick Sample Estimate</strong> to benchmark your GPU/CPU</span>
+                            }
+                        </div>
+                    </div>
+                </div>
+
+                <div class="form-hint">@_estimate.Summary</div>
+            }
+        }
+    </section>
+}
+
+@code {
+    [SupplyParameterFromQuery(Name = "movieId")]
+    public int? QueryMovieId { get; set; }
+
+    private List<Movie> _allMovies = [];
+    private Movie? _selectedMovie;
+    private int _selectedMovieId;
+    private string _movieFilter = string.Empty;
+
+    private List<TranscodeCodecAvailability> _codecs = [];
+    private bool _probingCodecs;
+
+    // Encoding parameters
+    private TranscodeResolution _targetResolution = TranscodeResolution.P1080;
+    private TranscodeVideoCodec _videoCodec = TranscodeVideoCodec.H264Nvenc;
+    private TranscodeRateControlMode _rateControlMode = TranscodeRateControlMode.ConstantQuality;
+    private int _qualityValue = 23;
+    private int _targetBitrateKbps = 4000;
+    private string _preset = "medium";
+    private TranscodeAudioMode _audioMode = TranscodeAudioMode.CopyOriginal;
+    private bool _replaceOriginal = true;
+    private bool _keepBackup;
+
+    // Estimate state
+    private TranscodeEstimateResult? _estimate;
+    private bool _estimating;
+    private string? _estimateProgressText;
+    private string? _bannerMessage;
+    private bool _bannerError;
+
+    private IEnumerable<Movie> FilteredMovies =>
+        string.IsNullOrWhiteSpace(_movieFilter)
+            ? _allMovies
+            : _allMovies.Where(m =>
+                m.Title.Contains(_movieFilter.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                (m.Year?.ToString().Contains(_movieFilter.Trim(), StringComparison.OrdinalIgnoreCase) ?? false));
+
+    protected override async Task OnInitializedAsync()
+    {
+        var settings = await SettingsService.GetAppSettingsAsync();
+        _keepBackup = settings.KeepOriginalBackup;
+
+        var (movies, _, _) = await MovieQueries.GetDashboardDataAsync(null, MovieFilterType.All, MovieSortOption.RecentlyAdded);
+        _allMovies = movies;
+
+        await ProbeCodecsAsync(forceRefresh: false);
+
+        if (QueryMovieId is > 0 && _allMovies.Any(m => m.Id == QueryMovieId.Value))
+        {
+            await SelectMovieAsync(QueryMovieId.Value);
+        }
+        else if (_allMovies.Count > 0)
+        {
+            await SelectMovieAsync(_allMovies[0].Id);
+        }
+    }
+
+    private async Task ProbeCodecsAsync(bool forceRefresh)
+    {
+        _probingCodecs = true;
+        try
+        {
+            _codecs = (await Transcoder.ProbeAvailableCodecsAsync(forceRefresh)).ToList();
+            // Auto-pick best available codec (prefer H.264 NVENC GPU if available, else H.264 CPU)
+            var currentAvail = _codecs.FirstOrDefault(c => c.Codec == _videoCodec && c.Available);
+            if (currentAvail is null)
+            {
+                var best = _codecs.FirstOrDefault(c => c.Available);
+                if (best is not null)
+                    _videoCodec = best.Codec;
+            }
+            UpdateInstantEstimate();
+        }
+        finally
+        {
+            _probingCodecs = false;
+        }
+    }
+
+    private async Task OnMovieSelectionChangedAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var id))
+        {
+            await SelectMovieAsync(id);
+        }
+    }
+
+    private async Task SelectMovieAsync(int movieId)
+    {
+        _selectedMovieId = movieId;
+        _selectedMovie = movieId > 0 ? await MovieQueries.GetMovieDetailAsync(movieId) : null;
+        UpdateInstantEstimate();
+    }
+
+    private VideoTranscodeRequest BuildRequest() => new(
+        MovieId: _selectedMovie!.Id,
+        SourceMediaPath: _selectedMovie.FilePath,
+        DurationSeconds: _selectedMovie.DurationSeconds ?? 0,
+        OriginalFileSizeBytes: _selectedMovie.FileSizeBytes,
+        SourceVideoCodec: _selectedMovie.VideoCodec,
+        CoverImagePath: _selectedMovie.EffectivePosterPath,
+        HasEmbeddedCover: _selectedMovie.HasEmbeddedCover,
+        TargetResolution: _targetResolution,
+        VideoCodec: _videoCodec,
+        RateControlMode: _rateControlMode,
+        QualityValue: _qualityValue,
+        TargetBitrateKbps: _targetBitrateKbps,
+        Preset: _preset,
+        AudioMode: _audioMode,
+        EmbedPosterIfAvailable: true,
+        ReplaceOriginal: _replaceOriginal,
+        KeepOriginalBackup: _keepBackup);
+
+    private void UpdateInstantEstimate()
+    {
+        if (_selectedMovie is null)
+        {
+            _estimate = null;
+            return;
+        }
+        _estimate = Transcoder.ComputeInstantEstimate(BuildRequest(), _selectedMovie.AudioTracks.Count);
+    }
+
+    private async Task RunSampleEstimateAsync()
+    {
+        if (_selectedMovie is null || _estimating) return;
+        _estimating = true;
+        _bannerMessage = null;
+        _estimateProgressText = "Preparing 3-scene benchmark sample...";
+        try
+        {
+            var prog = new Progress<string>(msg =>
+            {
+                _estimateProgressText = msg;
+                _ = InvokeAsync(StateHasChanged);
+            });
+            _estimate = await Transcoder.RunSampleEstimateAsync(BuildRequest(), _selectedMovie.AudioTracks.Count, prog);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Transcode] Sample estimate failed");
+            _estimate = new TranscodeEstimateResult(false, true, _selectedMovie.FileSizeBytes, 0, 0, null, null, 0, "", ex.Message);
+        }
+        finally
+        {
+            _estimating = false;
+            _estimateProgressText = null;
+        }
+    }
+
+    private async Task QueueTranscodeJobAsync()
+    {
+        if (_selectedMovie is null) return;
+        _bannerMessage = null;
+        try
+        {
+            var req = BuildRequest();
+            var resLabel = req.TargetResolution == TranscodeResolution.Original ? "Original" : $"{(int)req.TargetResolution}p";
+            var jobTitle = $"Re-Encode {_selectedMovie.Title} ({resLabel} · {req.VideoCodec})";
+
+            Logger.LogInformation("[UI:Transcode] Queueing {Title}", jobTitle);
+            await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+                Guid.NewGuid(),
+                BackgroundJobType.VideoTranscode,
+                jobTitle,
+                MovieId: _selectedMovie.Id,
+                TranscodeRequest: req));
+
+            _bannerMessage = $"Queued '{jobTitle}'. Track live progress, speed, ETA, or cancel from the Jobs Queue.";
+            _bannerError = false;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Transcode] Failed to queue re-encode job");
+            _bannerMessage = $"Failed to queue job: {ex.Message}";
+            _bannerError = true;
+        }
+    }
+
+    private void OnResolutionChanged(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<TranscodeResolution>(e.Value?.ToString(), out var v)) { _targetResolution = v; UpdateInstantEstimate(); }
+    }
+
+    private void OnCodecChanged(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<TranscodeVideoCodec>(e.Value?.ToString(), out var v)) { _videoCodec = v; UpdateInstantEstimate(); }
+    }
+
+    private void OnPresetChanged(ChangeEventArgs e)
+    {
+        _preset = e.Value?.ToString() ?? "medium";
+        UpdateInstantEstimate();
+    }
+
+    private void OnAudioModeChanged(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<TranscodeAudioMode>(e.Value?.ToString(), out var v)) { _audioMode = v; UpdateInstantEstimate(); }
+    }
+
+    private void OnRateControlChanged(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<TranscodeRateControlMode>(e.Value?.ToString(), out var v)) { _rateControlMode = v; UpdateInstantEstimate(); }
+    }
+
+    private void OnQualityInput(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var q)) { _qualityValue = Math.Clamp(q, 14, 38); UpdateInstantEstimate(); }
+    }
+
+    private void SetQuality(int q) { _qualityValue = q; UpdateInstantEstimate(); }
+
+    private void OnBitrateInput(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var b)) { _targetBitrateKbps = Math.Clamp(b, 300, 40000); UpdateInstantEstimate(); }
+    }
+
+    private void SetBitrate(int kbps) { _targetBitrateKbps = kbps; UpdateInstantEstimate(); }
+
+    private void OnOutputBehaviorChanged(ChangeEventArgs e)
+    {
+        _replaceOriginal = !string.Equals(e.Value?.ToString(), "alongside", StringComparison.OrdinalIgnoreCase);
+    }
+}

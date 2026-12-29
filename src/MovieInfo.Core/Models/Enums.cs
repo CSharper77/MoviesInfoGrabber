@@ -36,7 +36,8 @@ public enum BackgroundJobType
     SubtitleFetch = 2,
     SubtitleSync = 3,
     MkvCompile = 4,
-    PosterFetch = 5
+    PosterFetch = 5,
+    VideoTranscode = 6
 }
 
 public enum BackgroundJobStatus
@@ -73,4 +74,34 @@ public enum PreviewHardwareAccel
     Cpu = 1,
     NvidiaNvenc = 2,
     Vaapi = 3
+}
+
+public enum TranscodeResolution
+{
+    Original = 0,
+    P1080 = 1080,
+    P720 = 720,
+    P480 = 480
+}
+
+public enum TranscodeVideoCodec
+{
+    H264Nvenc = 0,
+    HevcNvenc = 1,
+    H264Cpu = 2,
+    HevcCpu = 3,
+    Av1Cpu = 4
+}
+
+public enum TranscodeRateControlMode
+{
+    ConstantQuality = 0,
+    TargetBitrate = 1
+}
+
+public enum TranscodeAudioMode
+{
+    CopyOriginal = 0,
+    AacStereo192 = 1,
+    Eac3Surround384 = 2
 }

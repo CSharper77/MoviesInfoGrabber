@@ -42,9 +42,13 @@ else
             </div>
             <p class="subtitle-muted" style="margin-top:0.35rem;">
                 @_movie.Container.ToUpperInvariant() &middot; @FormatHelper.FormatFileSize(_movie.FileSizeBytes)
-                @if (!string.IsNullOrWhiteSpace(_movie.ResolutionLabel))
+                @if (!string.IsNullOrWhiteSpace(_movie.ResolutionLabel) || (_movie.Width is > 0 && _movie.Height is > 0))
                 {
-                    <span>&middot; @_movie.ResolutionLabel</span>
+                    <span>&middot; @FormatHelper.FormatResolutionDimensions(_movie.Width, _movie.Height, _movie.ResolutionLabel)</span>
+                }
+                @if (!string.IsNullOrWhiteSpace(_movie.VideoCodec))
+                {
+                    <span>&middot; @FormatHelper.FormatVideoCodec(_movie.VideoCodec)</span>
                 }
                 @if (_movie.DurationSeconds is > 0)
                 {
@@ -62,6 +66,9 @@ else
         </div>
 
         <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+            <a class="btn btn-secondary" href="/transcode?movieId=@_movie.Id">
+                &#9881; Re-Encode Video
+            </a>
             <button class="btn btn-secondary" disabled="@_busy" @onclick="ReinspectMovieAsync">
                 &#8635; Re-inspect File
             </button>
@@ -186,6 +193,19 @@ else
                     {
                         <span class="tag tag-neutral">Container: MKV</span>
                     }
+
+                    @if (!string.IsNullOrWhiteSpace(_movie.VideoCodec))
+                    {
+                        var primaryVideo = _movie.VideoTracks.FirstOrDefault();
+                        var codecLabel = FormatHelper.FormatVideoCodec(_movie.VideoCodec);
+                        var profileSuffix = !string.IsNullOrWhiteSpace(primaryVideo?.Profile) ? $" ({primaryVideo.Profile})" : "";
+                        <span class="tag tag-info">Video: @codecLabel@profileSuffix</span>
+                    }
+
+                    @if (!string.IsNullOrWhiteSpace(_movie.ResolutionLabel) || (_movie.Width is > 0 && _movie.Height is > 0))
+                    {
+                        <span class="tag tag-info">Resolution: @FormatHelper.FormatResolutionDimensions(_movie.Width, _movie.Height, _movie.ResolutionLabel)</span>
+                    }
                 </div>
 
                 @if (!string.IsNullOrWhiteSpace(_movie.Overview))
@@ -266,8 +286,8 @@ else
                         {
                             <tr>
                                 <td>@v.StreamIndex</td>
-                                <td><strong>@v.Codec.ToUpperInvariant()</strong> @(v.Profile is not null ? $"({v.Profile})" : "")</td>
-                                <td>@(v.Width)x@(v.Height)</td>
+                                <td><strong>@FormatHelper.FormatVideoCodec(v.Codec)</strong> @(v.Profile is not null ? $"({v.Profile})" : "")</td>
+                                <td>@FormatHelper.FormatResolutionDimensions(v.Width, v.Height)</td>
                                 <td>@(v.FrameRate ?? "—")</td>
                                 <td>@(v.PixelFormat ?? "—")</td>
                             </tr>
@@ -932,9 +952,20 @@ else
         try { await JS.InvokeVoidAsync("movieInfoPlayer.releaseVideo", "moviePreviewPlayer"); } catch { }
         await MediaStreamRegistry.ReleaseMovieStreamsAsync(_movie.Id);
 
-        var keepEmbedded = _movie.SubtitleTracks
+        var keptEmbeddedInputs = _movie.SubtitleTracks
             .Where(s => s.SourceType == SubtitleSourceType.Embedded && s.IncludeInMux && s.StreamIndex.HasValue)
-            .Select(s => s.StreamIndex!.Value)
+            .Select(s => new MkvMuxSubtitleInput(
+                IsEmbedded: true,
+                EmbeddedStreamIndex: s.StreamIndex,
+                ExternalFilePath: null,
+                LanguageCode: s.LanguageCode,
+                TrackName: s.Title ?? s.LanguageName,
+                IsDefault: s.IsDefault,
+                IsForced: s.IsForced))
+            .ToList();
+
+        var keepEmbedded = keptEmbeddedInputs
+            .Select(s => s.EmbeddedStreamIndex!.Value)
             .ToList();
 
         var externalInputs = _movie.SubtitleTracks
@@ -957,7 +988,8 @@ else
             ExternalSubtitles: externalInputs,
             DefaultSubtitleLanguageCode: _settings.DefaultSubtitleLanguageCode,
             KeepOriginalBackup: _settings.KeepOriginalBackup,
-            DeleteLooseSrtAfterMux: _settings.DeleteLooseSrtAfterMux);
+            DeleteLooseSrtAfterMux: _settings.DeleteLooseSrtAfterMux,
+            EmbeddedSubtitles: keptEmbeddedInputs);
 
         await JobQueue.EnqueueAsync(new BackgroundJobRequest(
             Guid.NewGuid(),

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using MovieInfo.Core.Interfaces;
@@ -14,6 +16,102 @@ public partial class MkvMergeMuxer(
 {
     [GeneratedRegex(@"Progress:\s*(?<pct>\d+)%", RegexOptions.IgnoreCase)]
     private static partial Regex MkvMergeProgressRegex();
+
+    public static bool CanUseInPlacePropEdit(MkvMuxRequest request, MediaInspectionResult originalInspection)
+    {
+        if (!request.SourceMediaPath.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Adding external .srt files requires full muxing
+        if (request.ExternalSubtitles.Count > 0)
+            return false;
+
+        // Honor explicit backup preference via full mkvmerge swap
+        if (request.KeepOriginalBackup)
+            return false;
+
+        // Removing any embedded subtitle track requires full muxing
+        var existingSubIds = originalInspection.SubtitleStreams
+            .Select(s => s.StreamIndex)
+            .ToHashSet();
+        var keepSubIds = request.KeepEmbeddedSubtitleStreamIndices.ToHashSet();
+        return existingSubIds.SetEquals(keepSubIds);
+    }
+
+    public static List<string> BuildMkvPropEditArguments(
+        string mkvPath,
+        string? normalizedJpegCoverPath,
+        int? existingCoverAttachmentId,
+        MediaInspectionResult originalInspection,
+        MkvMuxRequest request)
+    {
+        var args = new List<string> { mkvPath };
+
+        // Update/embed cover.jpg attachment in place
+        if (!string.IsNullOrWhiteSpace(normalizedJpegCoverPath))
+        {
+            if (existingCoverAttachmentId.HasValue)
+            {
+                args.Add("--delete-attachment");
+                args.Add(existingCoverAttachmentId.Value.ToString());
+            }
+
+            args.Add("--attachment-name");
+            args.Add("cover.jpg");
+            args.Add("--attachment-mime-type");
+            args.Add("image/jpeg");
+            args.Add("--add-attachment");
+            args.Add(normalizedJpegCoverPath);
+        }
+
+        // Update embedded subtitle default/forced flags or language tags in place if changed
+        if (request.EmbeddedSubtitles is { Count: > 0 } && originalInspection.SubtitleStreams.Count > 0)
+        {
+            var desiredByStream = request.EmbeddedSubtitles
+                .Where(s => s.EmbeddedStreamIndex.HasValue)
+                .ToDictionary(s => s.EmbeddedStreamIndex!.Value, s => s);
+
+            for (var i = 0; i < originalInspection.SubtitleStreams.Count; i++)
+            {
+                var current = originalInspection.SubtitleStreams[i];
+                if (!desiredByStream.TryGetValue(current.StreamIndex, out var desired))
+                    continue;
+
+                var langChanged = !string.IsNullOrWhiteSpace(desired.LanguageCode) &&
+                                  !string.Equals(desired.LanguageCode, "und", StringComparison.OrdinalIgnoreCase) &&
+                                  !string.Equals(desired.LanguageCode, current.LanguageCode, StringComparison.OrdinalIgnoreCase);
+                var defaultChanged = desired.IsDefault != current.IsDefault;
+                var forcedChanged = desired.IsForced != current.IsForced;
+
+                if (!langChanged && !defaultChanged && !forcedChanged)
+                    continue;
+
+                // mkvpropedit uses 1-based subtitle track selectors (track:s1, track:s2, ...)
+                args.Add("--edit");
+                args.Add($"track:s{i + 1}");
+
+                if (defaultChanged)
+                {
+                    args.Add("--set");
+                    args.Add($"flag-default={(desired.IsDefault ? 1 : 0)}");
+                }
+
+                if (forcedChanged)
+                {
+                    args.Add("--set");
+                    args.Add($"flag-forced={(desired.IsForced ? 1 : 0)}");
+                }
+
+                if (langChanged)
+                {
+                    args.Add("--set");
+                    args.Add($"language={LanguageCodes.ToIso2B(desired.LanguageCode)}");
+                }
+            }
+        }
+
+        return args;
+    }
 
     public static List<string> BuildArguments(
         MkvMuxRequest request,
@@ -37,6 +135,29 @@ public partial class MkvMergeMuxer(
             var idCsv = string.Join(',', request.KeepEmbeddedSubtitleStreamIndices.Distinct().OrderBy(i => i));
             args.Add("--subtitle-tracks");
             args.Add(idCsv);
+
+            // Apply updated language / default / forced flags for kept embedded subtitle tracks
+            if (request.EmbeddedSubtitles is { Count: > 0 })
+            {
+                foreach (var emb in request.EmbeddedSubtitles)
+                {
+                    if (!emb.EmbeddedStreamIndex.HasValue)
+                        continue;
+
+                    var trackId = emb.EmbeddedStreamIndex.Value;
+                    if (!string.IsNullOrWhiteSpace(emb.LanguageCode) &&
+                        !string.Equals(emb.LanguageCode, "und", StringComparison.OrdinalIgnoreCase))
+                    {
+                        args.Add("--language");
+                        args.Add($"{trackId}:{LanguageCodes.ToIso2B(emb.LanguageCode)}");
+                    }
+
+                    args.Add("--default-track-flag");
+                    args.Add($"{trackId}:{(emb.IsDefault ? "yes" : "no")}");
+                    args.Add("--forced-display-flag");
+                    args.Add($"{trackId}:{(emb.IsForced ? "yes" : "no")}");
+                }
+            }
         }
         else
         {
@@ -104,8 +225,8 @@ public partial class MkvMergeMuxer(
             if (File.Exists(tempMkvPath))
                 File.Delete(tempMkvPath);
 
-            // Inspect original to know expected minimum video & audio counts for post-mux verification
-            statusMessage?.Report("Inspecting original media tracks before muxing...");
+            // Inspect original via fast mkvmerge -J (~25ms) to verify streams & check fast-path eligibility
+            statusMessage?.Report("Inspecting original media tracks...");
             var originalInspection = await mediaInspector.InspectAsync(request.SourceMediaPath, cancellationToken);
             if (!originalInspection.Success)
             {
@@ -135,7 +256,81 @@ public partial class MkvMergeMuxer(
                 }
             }
 
-            // Map embedded stream indices to mkvmerge track IDs
+            // FAST PATH (<1s): If file is already an MKV and no tracks are added/removed,
+            // update cover.jpg attachment and/or track flags IN PLACE via mkvpropedit without rewriting the video!
+            if (CanUseInPlacePropEdit(request, originalInspection))
+            {
+                var propEditArgs = BuildMkvPropEditArguments(
+                    request.SourceMediaPath,
+                    coverToAttach,
+                    originalInspection.CoverAttachment?.MkvAttachmentId,
+                    originalInspection,
+                    request);
+
+                if (propEditArgs.Count == 1)
+                {
+                    progressPercent?.Report(100);
+                    var upToDateMsg = $"'{Path.GetFileName(request.SourceMediaPath)}' is already up to date (no changes needed).";
+                    statusMessage?.Report(upToDateMsg);
+                    return new MkvMuxResult(true, request.SourceMediaPath, upToDateMsg);
+                }
+
+                var propEditPath = ResolveSiblingMkvPropEdit(settings.MkvMergePath);
+                logger.LogInformation("[MKV:FastPath] Updating movie #{MovieId} ('{File}') in place via mkvpropedit (attachCover={HasCover})",
+                    request.MovieId, Path.GetFileName(request.SourceMediaPath), coverToAttach is not null);
+
+                progressPercent?.Report(25);
+                statusMessage?.Report("Updating MKV header & poster in place via mkvpropedit (<1s)...");
+
+                await mediaStreamRegistry.ReleaseMovieStreamsAsync(request.MovieId);
+
+                var propSw = Stopwatch.StartNew();
+                ProcessExecutionResult? propResult = null;
+                for (var attempt = 1; attempt <= 4; attempt++)
+                {
+                    propResult = await ProcessRunner.RunAsync(propEditPath, propEditArgs, cancellationToken: cancellationToken);
+                    if (propResult.StartedSuccessfully && propResult.ExitCode == 0)
+                        break;
+
+                    // Retry briefly only if file handle is transiently locked
+                    var errText = $"{propResult.StandardError} {propResult.StandardOutput}";
+                    if (attempt < 4 && (errText.Contains("open", StringComparison.OrdinalIgnoreCase) ||
+                                        errText.Contains("lock", StringComparison.OrdinalIgnoreCase) ||
+                                        errText.Contains("access", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        await mediaStreamRegistry.ReleaseMovieStreamsAsync(request.MovieId);
+                        await Task.Delay(250, cancellationToken);
+                        continue;
+                    }
+                    break;
+                }
+                propSw.Stop();
+
+                if (propResult is { StartedSuccessfully: true, ExitCode: 0 })
+                {
+                    progressPercent?.Report(85);
+                    statusMessage?.Report("Verifying updated MKV header (mkvmerge -J)...");
+
+                    var quickVerify = await mediaInspector.InspectAsync(request.SourceMediaPath, cancellationToken);
+                    if (quickVerify.Success &&
+                        quickVerify.VideoStreams.Count >= originalInspection.VideoStreams.Count &&
+                        quickVerify.AudioStreams.Count >= originalInspection.AudioStreams.Count)
+                    {
+                        progressPercent?.Report(100);
+                        var fastSummary = $"Updated '{Path.GetFileName(request.SourceMediaPath)}' in place via mkvpropedit in {propSw.ElapsedMilliseconds} ms (zero file rewrite).";
+                        logger.LogInformation("[MKV:FastPath] {Summary}", fastSummary);
+                        statusMessage?.Report(fastSummary);
+                        return new MkvMuxResult(true, request.SourceMediaPath, fastSummary);
+                    }
+                }
+
+                logger.LogWarning(
+                    "[MKV:FastPath] mkvpropedit unavailable or failed (started={Started}, exit={Exit}, err='{Err}'); falling back to full mkvmerge.",
+                    propResult?.StartedSuccessfully, propResult?.ExitCode,
+                    (propResult?.StandardError ?? propResult?.StartError ?? "").Trim());
+            }
+
+            // FULL MUX PATH: mkvmerge stream copy (container upgrade, adding .srt tracks, removing tracks, or fallback)
             var muxArgs = BuildArguments(request, tempMkvPath, coverToAttach);
             logger.LogInformation("[MKV] Starting mkvmerge for movie #{MovieId}: '{Source}' -> '{Temp}' (keepEmbeddedSubs={KeepSubs}, externalSubs={ExtSubs}, attachCover={HasCover})",
                 request.MovieId, request.SourceMediaPath, tempMkvPath,
@@ -144,18 +339,30 @@ public partial class MkvMergeMuxer(
             statusMessage?.Report("Running mkvmerge (stream copy — zero re-encoding)...");
             progressPercent?.Report(5);
 
+            var lastReportedPct = -1;
+            var lastReportTick = Stopwatch.GetTimestamp();
+
             var muxResult = await ProcessRunner.RunAsync(
                 settings.MkvMergePath,
                 muxArgs,
                 onStdOutLine: line =>
                 {
                     var match = MkvMergeProgressRegex().Match(line);
-                    if (match.Success && int.TryParse(match.Groups["pct"].Value, out var pct))
-                    {
-                        var scaled = Math.Clamp((int)Math.Round(5 + pct * 0.80), 5, 85);
-                        progressPercent?.Report(scaled);
-                        statusMessage?.Report($"Muxing MKV (stream copy): {pct}%");
-                    }
+                    if (!match.Success || !int.TryParse(match.Groups["pct"].Value, out var pct))
+                        return;
+
+                    // Throttle progress updates so stdout is never stalled by SignalR/logging chatter
+                    var nowTick = Stopwatch.GetTimestamp();
+                    var elapsedMs = Stopwatch.GetElapsedTime(lastReportTick, nowTick).TotalMilliseconds;
+                    if (pct < 100 && pct - lastReportedPct < 2 && elapsedMs < 350)
+                        return;
+
+                    lastReportedPct = pct;
+                    lastReportTick = nowTick;
+
+                    var scaled = Math.Clamp((int)Math.Round(5 + pct * 0.85), 5, 90);
+                    progressPercent?.Report(scaled);
+                    statusMessage?.Report($"Muxing MKV (stream copy): {pct}%");
                 },
                 cancellationToken: cancellationToken);
 
@@ -173,24 +380,14 @@ public partial class MkvMergeMuxer(
                 return new MkvMuxResult(false, null, $"mkvmerge failed (exit {muxResult.ExitCode}): {err}");
             }
 
-            // Verify temp .mkv.tmp with mkvmerge --identify and ffprobe BEFORE touching original
-            progressPercent?.Report(88);
-            statusMessage?.Report("Verifying temporary .mkv.tmp integrity with mkvmerge & ffprobe...");
-
-            var identify = await ProcessRunner.RunAsync(
-                settings.MkvMergePath,
-                ["--identify", tempMkvPath],
-                cancellationToken: cancellationToken);
-
-            if (identify.ExitCode != 0)
-            {
-                return new MkvMuxResult(false, null, $"Verification failed: mkvmerge --identify rejected temp output ({identify.StandardError}). Original file untouched.");
-            }
+            // Single fast verification via mkvmerge -J (~25ms) — validates container & stream counts in one pass
+            progressPercent?.Report(92);
+            statusMessage?.Report("Verifying temporary .mkv.tmp integrity (mkvmerge -J)...");
 
             var verified = await mediaInspector.InspectAsync(tempMkvPath, cancellationToken);
             if (!verified.Success)
             {
-                return new MkvMuxResult(false, null, $"Verification failed: ffprobe could not read temp MKV ({verified.Error}). Original file untouched.");
+                return new MkvMuxResult(false, null, $"Verification failed: could not read temp MKV ({verified.Error}). Original file untouched.");
             }
 
             if (verified.VideoStreams.Count < originalInspection.VideoStreams.Count)
@@ -204,7 +401,7 @@ public partial class MkvMergeMuxer(
             }
 
             // Safe swap: release any active in-app preview streams, then move original to backup/staging with retry
-            progressPercent?.Report(94);
+            progressPercent?.Report(95);
             statusMessage?.Report("Verification passed. Releasing preview streams and replacing original file...");
 
             await mediaStreamRegistry.ReleaseMovieStreamsAsync(request.MovieId);
@@ -295,6 +492,20 @@ public partial class MkvMergeMuxer(
                 // ignore temp cleanup failure
             }
         }
+    }
+
+    public static string ResolveSiblingMkvPropEdit(string mkvMergeConfiguredPath)
+    {
+        var resolvedMerge = ToolPathResolver.Resolve(mkvMergeConfiguredPath);
+        var dir = Path.GetDirectoryName(resolvedMerge);
+        var exeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "mkvpropedit.exe" : "mkvpropedit";
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            var sibling = Path.Combine(dir, exeName);
+            if (File.Exists(sibling))
+                return sibling;
+        }
+        return "mkvpropedit";
     }
 
     private async Task MoveFileWithRetryAsync(

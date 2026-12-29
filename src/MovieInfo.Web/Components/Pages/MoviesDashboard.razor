@@ -54,7 +54,7 @@
     <div class="toolbar-group">
         <input class="input input-search"
                type="search"
-               placeholder="Search title, year, or filename..."
+               placeholder="Search title, year, codec (HEVC/H.264), resolution..."
                value="@_search"
                @oninput="OnSearchInputAsync" />
 
@@ -130,7 +130,7 @@ else
                 .Take(4)
                 .ToList();
 
-            <div class="movie-card" @onclick="() => OpenMovie(movie.Id)">
+            <a class="movie-card" href="/movies/@movie.Id">
                 <div class="poster-frame">
                     @if (movie.HasAnyPoster)
                     {
@@ -171,10 +171,35 @@ else
                         <span>@movie.Container.ToUpperInvariant()</span>
                         <span>&middot;</span>
                         <span>@FormatHelper.FormatFileSize(movie.FileSizeBytes)</span>
-                        @if (!string.IsNullOrWhiteSpace(movie.ResolutionLabel))
+                        @if (movie.Width is > 0 && movie.Height is > 0)
+                        {
+                            <span>&middot;</span>
+                            <span>@(movie.Width)&times;@(movie.Height)</span>
+                        }
+                        else if (!string.IsNullOrWhiteSpace(movie.ResolutionLabel))
                         {
                             <span>&middot;</span>
                             <span>@movie.ResolutionLabel</span>
+                        }
+                    </div>
+
+                    <!-- Video resolution & codec pills -->
+                    <div class="tag-row">
+                        <span class="tag-label">VID</span>
+                        @if (!string.IsNullOrWhiteSpace(movie.ResolutionLabel))
+                        {
+                            var dimsTooltip = movie.Width is > 0 && movie.Height is > 0
+                                ? $"Resolution: {movie.Width}×{movie.Height}"
+                                : $"Resolution: {movie.ResolutionLabel}";
+                            <span class="tag tag-info" title="@dimsTooltip">@movie.ResolutionLabel</span>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(movie.VideoCodec))
+                        {
+                            <span class="tag tag-neutral" title="Video codec: @movie.VideoCodec">@FormatHelper.FormatVideoCodec(movie.VideoCodec)</span>
+                        }
+                        @if (string.IsNullOrWhiteSpace(movie.ResolutionLabel) && string.IsNullOrWhiteSpace(movie.VideoCodec))
+                        {
+                            <span class="tag tag-neutral">&mdash;</span>
                         }
                     </div>
 
@@ -238,7 +263,7 @@ else
                         }
                     </div>
                 </div>
-            </div>
+            </a>
         }
     </div>
 }
@@ -360,8 +385,6 @@ else
         _filter = MovieFilterType.All;
         await LoadDashboardAsync();
     }
-
-    private void OpenMovie(int movieId) => Nav.NavigateTo($"/movies/{movieId}");
 
     private static string GetPosterBadgeClass(PosterStatus status) => status switch
     {

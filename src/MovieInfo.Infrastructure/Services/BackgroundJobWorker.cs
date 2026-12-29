@@ -20,18 +20,36 @@ public class BackgroundJobWorker(
 
         await foreach (var job in jobQueue.DequeueAllAsync(stoppingToken))
         {
+            if (jobQueue.IsJobCancelled(job.JobId))
+            {
+                logger.LogInformation("[JobWorker] Skipping already-cancelled job {JobId}: '{Title}'", job.JobId, job.Title);
+                continue;
+            }
+
+            using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            jobQueue.RegisterRunningJobCts(job.JobId, jobCts);
+
             try
             {
-                await ExecuteSingleJobAsync(job, stoppingToken);
+                await ExecuteSingleJobAsync(job, jobCts.Token);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
+            catch (OperationCanceledException)
+            {
+                logger.LogWarning("[JobWorker] Job {JobId} ({JobType}) was cancelled by user.", job.JobId, job.JobType);
+                await ReportAsync(job, BackgroundJobStatus.Cancelled, 0, "Cancelled by user.", stoppingToken);
+            }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Unhandled exception in background job {JobId} ({JobType})", job.JobId, job.JobType);
                 await ReportAsync(job, BackgroundJobStatus.Failed, 100, $"Error: {ex.Message}", stoppingToken);
+            }
+            finally
+            {
+                jobQueue.UnregisterRunningJobCts(job.JobId);
             }
         }
     }
@@ -115,9 +133,9 @@ public class BackgroundJobWorker(
                 var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<MovieInfoDbContext>>();
 
                 var lastPct = 5;
-                var pctProg = new Progress<int>(p => lastPct = p);
-                var msgProg = new Progress<string>(msg =>
-                    _ = ReportAsync(job, BackgroundJobStatus.Running, lastPct, msg, ct));
+                var pctProg = new InlineProgress<int>(p => Volatile.Write(ref lastPct, p));
+                var msgProg = new InlineProgress<string>(msg =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, Volatile.Read(ref lastPct), msg));
 
                 var result = await muxer.BuildAndReplaceAsync(job.MuxRequest, pctProg, msgProg, ct);
                 if (!result.Success || string.IsNullOrWhiteSpace(result.OutputFilePath))
@@ -145,6 +163,51 @@ public class BackgroundJobWorker(
                 break;
             }
 
+            case BackgroundJobType.VideoTranscode when job.TranscodeRequest is not null:
+            {
+                var transcoder = scope.ServiceProvider.GetRequiredService<IVideoTranscoder>();
+                var scanner = scope.ServiceProvider.GetRequiredService<ILibraryScanner>();
+                var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<MovieInfoDbContext>>();
+
+                var lastPct = 2;
+                var pctProg = new InlineProgress<int>(p => Volatile.Write(ref lastPct, p));
+                var msgProg = new InlineProgress<string>(msg =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, Volatile.Read(ref lastPct), msg));
+
+                var result = await transcoder.TranscodeAsync(job.TranscodeRequest, pctProg, msgProg, ct);
+                if (!result.Success || string.IsNullOrWhiteSpace(result.OutputFilePath))
+                {
+                    await ReportAsync(job, BackgroundJobStatus.Failed, 100, result.Message, ct);
+                    break;
+                }
+
+                if (job.TranscodeRequest.ReplaceOriginal)
+                {
+                    await using (var db = await dbFactory.CreateDbContextAsync(ct))
+                    {
+                        var movie = await db.Movies.FirstOrDefaultAsync(m => m.Id == job.TranscodeRequest.MovieId, ct);
+                        if (movie is not null)
+                        {
+                            movie.FilePath = result.OutputFilePath;
+                            movie.FileName = Path.GetFileName(result.OutputFilePath);
+                            movie.Container = "mkv";
+                            movie.LastMuxedAtUtc = DateTime.UtcNow;
+                            await db.SaveChangesAsync(ct);
+                        }
+                    }
+
+                    await scanner.InspectMovieAsync(job.TranscodeRequest.MovieId, fetchTmdbIfMissing: false, ct);
+                }
+                else
+                {
+                    // Index the newly saved sibling file immediately so it appears at the top of the Dashboard
+                    await scanner.SyncLibraryChangesAsync(job.JobId, [result.OutputFilePath], [], null, ct);
+                }
+
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, result.Message, ct);
+                break;
+            }
+
             default:
                 await ReportAsync(job, BackgroundJobStatus.Failed, 100, "Invalid job payload.", ct);
                 break;
@@ -153,6 +216,36 @@ public class BackgroundJobWorker(
         sw.Stop();
         logger.LogInformation("[JobWorker] Finished {JobType} job {JobId} in {ElapsedMs} ms",
             job.JobType, job.JobId, sw.ElapsedMilliseconds);
+    }
+
+    private void ReportNonBlocking(
+        BackgroundJobRequest job,
+        BackgroundJobStatus status,
+        int percent,
+        string message)
+    {
+        var update = new JobProgressUpdate(
+            job.JobId,
+            job.JobType,
+            status,
+            job.MovieId,
+            job.Title,
+            message,
+            Math.Clamp(percent, 0, 100),
+            DateTime.UtcNow);
+
+        jobQueue.UpdateState(update);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await notifier.NotifyAsync(update, CancellationToken.None);
+            }
+            catch
+            {
+                // ignore transient SignalR/UI broadcast errors during progress ticks
+            }
+        });
     }
 
     private async Task ReportAsync(

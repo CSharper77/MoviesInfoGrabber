@@ -23,8 +23,9 @@ public class FfmpegMediaInspector(
 
         var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
 
-        // Fast path for MKV files: mkvmerge -J reads only the EBML header (~20-40ms vs ~500-2000ms for ffprobe)
-        if (mediaFilePath.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
+        // Fast path for MKV files (including .mkv.tmp staging files): mkvmerge -J reads only the EBML header (~20-40ms vs ~500-2000ms for ffprobe)
+        if (mediaFilePath.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase) ||
+            mediaFilePath.EndsWith(".mkv.tmp", StringComparison.OrdinalIgnoreCase))
         {
             var mkvRes = await ProcessRunner.RunAsync(
                 settings.MkvMergePath,

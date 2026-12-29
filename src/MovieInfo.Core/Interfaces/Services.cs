@@ -175,6 +175,31 @@ public interface IBackgroundJobQueue
     IReadOnlyList<JobProgressUpdate> GetRecentJobs();
     bool HasActiveJob(BackgroundJobType jobType, int? movieId = null);
     void ClearCompletedJobs();
+    bool TryCancelJob(Guid jobId);
+    bool IsJobCancelled(Guid jobId);
+    void RegisterRunningJobCts(Guid jobId, CancellationTokenSource cts);
+    void UnregisterRunningJobCts(Guid jobId);
+}
+
+public interface IVideoTranscoder
+{
+    Task<IReadOnlyList<TranscodeCodecAvailability>> ProbeAvailableCodecsAsync(
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default);
+
+    TranscodeEstimateResult ComputeInstantEstimate(VideoTranscodeRequest request, int audioTrackCount);
+
+    Task<TranscodeEstimateResult> RunSampleEstimateAsync(
+        VideoTranscodeRequest request,
+        int audioTrackCount,
+        IProgress<string>? status = null,
+        CancellationToken cancellationToken = default);
+
+    Task<VideoTranscodeResult> TranscodeAsync(
+        VideoTranscodeRequest request,
+        IProgress<int>? progressPercent = null,
+        IProgress<string>? statusMessage = null,
+        CancellationToken cancellationToken = default);
 }
 
 public record BackgroundJobRequest(
@@ -186,7 +211,8 @@ public record BackgroundJobRequest(
     SyncEnginePreference? SyncEngineOverride = null,
     MkvMuxRequest? MuxRequest = null,
     List<string>? IncrementalAddedFiles = null,
-    List<int>? IncrementalDeletedMovieIds = null);
+    List<int>? IncrementalDeletedMovieIds = null,
+    VideoTranscodeRequest? TranscodeRequest = null);
 
 public interface IJobProgressNotifier
 {

@@ -15,6 +15,8 @@ public class BackgroundJobQueue(
 
     private readonly ConcurrentDictionary<Guid, JobProgressUpdate> _recentJobs = new();
     private readonly ConcurrentDictionary<Guid, long> _enqueueSequence = new();
+    private readonly ConcurrentDictionary<Guid, byte> _cancelledJobs = new();
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _runningJobCts = new();
     private long _sequenceCounter;
 
     public async ValueTask<Guid> EnqueueAsync(BackgroundJobRequest request, CancellationToken cancellationToken = default)
@@ -84,8 +86,48 @@ public class BackgroundJobQueue(
         {
             _recentJobs.TryRemove(id, out _);
             _enqueueSequence.TryRemove(id, out _);
+            _cancelledJobs.TryRemove(id, out _);
         }
     }
+
+    public bool TryCancelJob(Guid jobId)
+    {
+        if (!_recentJobs.TryGetValue(jobId, out var existing))
+            return false;
+
+        if (existing.Status is not (BackgroundJobStatus.Queued or BackgroundJobStatus.Running))
+            return false;
+
+        _cancelledJobs[jobId] = 1;
+        logger.LogWarning("[JobQueue] Cancellation requested for job {JobId} ('{Title}', status={Status})",
+            jobId, existing.Title, existing.Status);
+
+        if (_runningJobCts.TryGetValue(jobId, out var cts))
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        else if (existing.Status == BackgroundJobStatus.Queued)
+        {
+            var cancelled = existing with
+            {
+                Status = BackgroundJobStatus.Cancelled,
+                Message = "Cancelled while queued.",
+                TimestampUtc = DateTime.UtcNow
+            };
+            _recentJobs[jobId] = cancelled;
+            _ = notifier.NotifyAsync(cancelled);
+        }
+
+        return true;
+    }
+
+    public bool IsJobCancelled(Guid jobId) => _cancelledJobs.ContainsKey(jobId);
+
+    public void RegisterRunningJobCts(Guid jobId, CancellationTokenSource cts) =>
+        _runningJobCts[jobId] = cts;
+
+    public void UnregisterRunningJobCts(Guid jobId) =>
+        _runningJobCts.TryRemove(jobId, out _);
 
     private void TrimOldJobs()
     {

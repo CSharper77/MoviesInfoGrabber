@@ -49,7 +49,12 @@ public class MovieQueryService(
             filtered = filtered.Where(m =>
                 m.Title.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 m.FileName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
-                (m.Year?.ToString().Contains(term, StringComparison.OrdinalIgnoreCase) ?? false));
+                (m.Year?.ToString().Contains(term, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (!string.IsNullOrWhiteSpace(m.VideoCodec) &&
+                 (m.VideoCodec.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                  FormatHelper.FormatVideoCodec(m.VideoCodec).Contains(term, StringComparison.OrdinalIgnoreCase))) ||
+                (!string.IsNullOrWhiteSpace(m.ResolutionLabel) &&
+                 m.ResolutionLabel.Contains(term, StringComparison.OrdinalIgnoreCase)));
         }
 
         filtered = filter switch

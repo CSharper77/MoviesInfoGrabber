@@ -50,8 +50,9 @@ public static class DependencyInjection
         services.AddScoped<ISubtitleSyncEngine, FfsubsyncEngine>();
         services.AddScoped<ISubtitleSyncCoordinator, SubtitleSyncCoordinator>();
 
-        // MKV Muxer
+        // MKV Muxer & Video Transcoder
         services.AddScoped<IMkvMuxer, MkvMergeMuxer>();
+        services.AddScoped<IVideoTranscoder, VideoTranscoderService>();
 
         // Background channel queue + hosted workers
         services.AddSingleton<BackgroundJobQueue>();
