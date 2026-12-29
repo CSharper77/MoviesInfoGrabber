@@ -127,6 +127,9 @@ public interface ISettingsService
 
 public interface ILibraryScanner
 {
+    Task<(List<string> AddedFiles, List<int> DeletedMovieIds)> DetectLibraryChangesAsync(
+        CancellationToken cancellationToken = default);
+
     Task ScanAllLibrariesAsync(
         Guid jobId,
         IProgress<(int Percent, string Message)>? progress = null,
@@ -163,6 +166,7 @@ public interface IBackgroundJobQueue
     IAsyncEnumerable<BackgroundJobRequest> DequeueAllAsync(CancellationToken cancellationToken);
     IReadOnlyList<JobProgressUpdate> GetRecentJobs();
     bool HasActiveJob(BackgroundJobType jobType, int? movieId = null);
+    void ClearCompletedJobs();
 }
 
 public record BackgroundJobRequest(

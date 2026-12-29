@@ -22,6 +22,63 @@ public class LibraryScannerService(
 
     private static readonly string[] SubtitleSubfolderNames = ["Subs", "Subtitles", "Sub"];
 
+    public async Task<(List<string> AddedFiles, List<int> DeletedMovieIds)> DetectLibraryChangesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
+        var libraryPaths = (await settingsService.GetLibraryPathsAsync(cancellationToken))
+            .Where(p => p.Enabled)
+            .ToList();
+
+        if (libraryPaths.Count == 0)
+            return ([], []);
+
+        var ignoredFolders = settings.GetIgnoredFolderList().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var minBytes = (long)settings.MinimumFileSizeMb * 1024L * 1024L;
+
+        var discoveredFiles = new List<string>();
+        var accessibleRoots = new List<string>();
+
+        foreach (var lib in libraryPaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!Directory.Exists(lib.Path))
+                continue;
+
+            accessibleRoots.Add(NormalizeDirPrefix(lib.Path));
+            DiscoverFilesInRoot(lib.Path, lib.RecursiveScan, ignoredFolders, minBytes, discoveredFiles, cancellationToken);
+        }
+
+        if (accessibleRoots.Count == 0)
+            return ([], []);
+
+        var discoveredSet = discoveredFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+        var existingMovies = await db.Movies
+            .AsNoTracking()
+            .Select(m => new { m.Id, m.FilePath })
+            .ToListAsync(cancellationToken);
+
+        var existingSet = existingMovies
+            .Select(m => m.FilePath)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var added = discoveredSet
+            .Where(f => !existingSet.Contains(f))
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var deleted = existingMovies
+            .Where(m => accessibleRoots.Any(r => IsUnderRoot(m.FilePath, r)) &&
+                        !discoveredSet.Contains(m.FilePath) &&
+                        !File.Exists(m.FilePath))
+            .Select(m => m.Id)
+            .ToList();
+
+        return (added, deleted);
+    }
+
     public async Task ScanAllLibrariesAsync(
         Guid jobId,
         IProgress<(int Percent, string Message)>? progress = null,
@@ -483,11 +540,11 @@ public class LibraryScannerService(
         var discoveredSet = discoveredFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var allMovies = await db.Movies.ToListAsync(cancellationToken);
 
+        var normalizedRoots = accessibleRoots.Select(NormalizeDirPrefix).ToList();
         var toRemove = new List<Movie>();
         foreach (var movie in allMovies)
         {
-            var belongsToAccessibleRoot = accessibleRoots.Any(root =>
-                movie.FilePath.StartsWith(root, StringComparison.OrdinalIgnoreCase));
+            var belongsToAccessibleRoot = normalizedRoots.Any(root => IsUnderRoot(movie.FilePath, root));
 
             if (belongsToAccessibleRoot && !discoveredSet.Contains(movie.FilePath) && !File.Exists(movie.FilePath))
             {
@@ -497,10 +554,47 @@ public class LibraryScannerService(
 
         if (toRemove.Count > 0)
         {
+            foreach (var movie in toRemove)
+            {
+                TryDeleteFile(movie.EmbeddedPosterCachePath);
+                TryDeleteFile(movie.TmdbPosterCachePath);
+            }
+
             db.Movies.RemoveRange(toRemove);
             await db.SaveChangesAsync(cancellationToken);
-            logger.LogInformation("Pruned {Count} removed movies from database.", toRemove.Count);
+            logger.LogInformation("[Scanner] Pruned {Count} removed movie(s) from database.", toRemove.Count);
         }
+    }
+
+    private static string NormalizeDirPrefix(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path.Trim());
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        }
+        catch
+        {
+            return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        }
+    }
+
+    private static bool IsUnderRoot(string filePath, string normalizedRoot)
+    {
+        try
+        {
+            return Path.GetFullPath(filePath).StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return filePath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void TryDeleteFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
     private static void DiscoverFilesInRoot(

@@ -33,12 +33,15 @@ public class SettingsService(
 
         if (existing is null)
         {
+            settings.AutoScanIntervalSeconds = Math.Max(10, settings.AutoScanIntervalSeconds);
             db.AppSettings.Add(settings);
         }
         else
         {
             existing.IgnoredFoldersCsv = settings.IgnoredFoldersCsv.Trim();
             existing.MinimumFileSizeMb = Math.Max(0, settings.MinimumFileSizeMb);
+            existing.AutoScanEnabled = settings.AutoScanEnabled;
+            existing.AutoScanIntervalSeconds = Math.Max(10, settings.AutoScanIntervalSeconds);
             existing.TmdbEnabled = settings.TmdbEnabled;
             existing.TmdbReadAccessToken = settings.TmdbReadAccessToken.Trim();
             existing.DefaultSubtitleLanguageCode = LanguageCodes.NormalizeToIso1(settings.DefaultSubtitleLanguageCode);
@@ -55,7 +58,8 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
-        logger?.LogInformation("[Settings] Saved AppSettings (TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
+        logger?.LogInformation("[Settings] Saved AppSettings (AutoScan={AutoScan}/{Interval}s, TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
+            settings.AutoScanEnabled, Math.Max(10, settings.AutoScanIntervalSeconds),
             settings.TmdbEnabled, settings.DefaultSubtitleLanguageCode, settings.DefaultSyncEngine, settings.MinimumFileSizeMb);
     }
 

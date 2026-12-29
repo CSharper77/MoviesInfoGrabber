@@ -63,10 +63,10 @@ public class MovieQueryService(
 
         filtered = sort switch
         {
+            MovieSortOption.RecentlyAdded => filtered.OrderByDescending(m => m.AddedAtUtc).ThenByDescending(m => m.Id),
             MovieSortOption.TitleDesc => filtered.OrderByDescending(m => m.Title, StringComparer.OrdinalIgnoreCase),
             MovieSortOption.YearDesc => filtered.OrderByDescending(m => m.Year ?? 0).ThenBy(m => m.Title, StringComparer.OrdinalIgnoreCase),
             MovieSortOption.YearAsc => filtered.OrderBy(m => m.Year ?? 9999).ThenBy(m => m.Title, StringComparer.OrdinalIgnoreCase),
-            MovieSortOption.RecentlyAdded => filtered.OrderByDescending(m => m.AddedAtUtc),
             MovieSortOption.FileSizeDesc => filtered.OrderByDescending(m => m.FileSizeBytes),
             _ => filtered.OrderBy(m => m.Title, StringComparer.OrdinalIgnoreCase)
         };

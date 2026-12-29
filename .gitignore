@@ -3,7 +3,9 @@ obj/
 .vs/
 .vscode/
 TestResults/
-data/
+/data/
+src/MovieInfo.Web/data/
+!src/MovieInfo.Infrastructure/Data/
 movies/
 *.db
 *.db-shm

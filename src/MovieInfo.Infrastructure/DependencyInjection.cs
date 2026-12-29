@@ -53,10 +53,11 @@ public static class DependencyInjection
         // MKV Muxer
         services.AddScoped<IMkvMuxer, MkvMergeMuxer>();
 
-        // Background channel queue + hosted worker
+        // Background channel queue + hosted workers
         services.AddSingleton<BackgroundJobQueue>();
         services.AddSingleton<IBackgroundJobQueue>(sp => sp.GetRequiredService<BackgroundJobQueue>());
         services.AddHostedService<BackgroundJobWorker>();
+        services.AddHostedService<PeriodicLibraryScanWorker>();
 
         return services;
     }

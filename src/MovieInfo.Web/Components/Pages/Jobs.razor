@@ -1,0 +1,238 @@
+@page "/jobs"
+@implements IDisposable
+@inject IBackgroundJobQueue JobQueue
+@inject IJobProgressNotifier ProgressNotifier
+
+<PageTitle>Jobs Queue — MovieInfo</PageTitle>
+
+<div class="page-header">
+    <div>
+        <h1>Background Jobs &amp; Queue</h1>
+        <p class="subtitle-muted">Live view of running, queued, and recently completed scans, subtitle fetches, syncs, and MKV builds.</p>
+    </div>
+    <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+        <button type="button" class="btn btn-secondary" @onclick="ClearCompleted" disabled="@(_completedJobs.Count == 0)">
+            Clear Completed History
+        </button>
+    </div>
+</div>
+
+<!-- Summary Strip -->
+<div class="summary-strip">
+    <div class="stat-card">
+        <span class="stat-label">Running</span>
+        <span class="stat-value accent">@_runningJobs.Count</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Queued</span>
+        <span class="stat-value @(_queuedJobs.Count > 0 ? "warning" : "accent")">@_queuedJobs.Count</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Completed</span>
+        <span class="stat-value success">@_completedJobs.Count(j => j.Status == BackgroundJobStatus.Completed)</span>
+    </div>
+    <div class="stat-card">
+        <span class="stat-label">Failed</span>
+        <span class="stat-value @(_completedJobs.Any(j => j.Status == BackgroundJobStatus.Failed) ? "danger" : "success")">
+            @_completedJobs.Count(j => j.Status == BackgroundJobStatus.Failed)
+        </span>
+    </div>
+</div>
+
+<!-- Active & Queued Jobs -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>Active &amp; Queued (@(_runningJobs.Count + _queuedJobs.Count))</h2>
+    </div>
+
+    @if (_runningJobs.Count == 0 && _queuedJobs.Count == 0)
+    {
+        <p class="subtitle-muted" style="margin:0;">No jobs are currently running or waiting in the queue.</p>
+    }
+    else
+    {
+        <div style="overflow-x:auto;">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Pos</th>
+                        <th>Status</th>
+                        <th>Type</th>
+                        <th>Task</th>
+                        <th>Progress</th>
+                        <th>Updated</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var job in _runningJobs)
+                    {
+                        <tr style="background: rgba(59, 130, 246, 0.08);">
+                            <td><span class="tag tag-info">Active</span></td>
+                            <td><span class="tag tag-info">Running</span></td>
+                            <td><span class="tag tag-neutral">@FormatJobType(job.JobType)</span></td>
+                            <td>
+                                <div style="font-weight:600;">
+                                    @if (job.MovieId is > 0)
+                                    {
+                                        <a href="/movies/@job.MovieId" style="text-decoration:underline;">@job.Title</a>
+                                    }
+                                    else
+                                    {
+                                        @job.Title
+                                    }
+                                </div>
+                                <div style="font-size:0.78rem; color:var(--text-secondary);">@job.Message</div>
+                            </td>
+                            <td style="min-width:210px;">
+                                <div style="display:flex; align-items:center; gap:0.55rem;">
+                                    <div class="progress-track" style="width:140px;">
+                                        <div class="progress-fill" style="width: @(job.ProgressPercent)%"></div>
+                                    </div>
+                                    <span style="font-size:0.8rem; color:var(--text-secondary);">@job.ProgressPercent%</span>
+                                </div>
+                            </td>
+                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
+                                @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
+                            </td>
+                        </tr>
+                    }
+
+                    @for (var i = 0; i < _queuedJobs.Count; i++)
+                    {
+                        var job = _queuedJobs[i];
+                        <tr>
+                            <td><span class="tag tag-warn">#@(i + 1)</span></td>
+                            <td><span class="tag tag-warn">Queued</span></td>
+                            <td><span class="tag tag-neutral">@FormatJobType(job.JobType)</span></td>
+                            <td>
+                                <div style="font-weight:600;">
+                                    @if (job.MovieId is > 0)
+                                    {
+                                        <a href="/movies/@job.MovieId" style="text-decoration:underline;">@job.Title</a>
+                                    }
+                                    else
+                                    {
+                                        @job.Title
+                                    }
+                                </div>
+                                <div style="font-size:0.78rem; color:var(--text-secondary);">@job.Message</div>
+                            </td>
+                            <td style="color:var(--text-muted); font-size:0.8rem;">Waiting...</td>
+                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
+                                @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+<!-- Completed / Failed History -->
+<section class="panel">
+    <div class="panel-header">
+        <h2>Recent History (@_completedJobs.Count)</h2>
+    </div>
+
+    @if (_completedJobs.Count == 0)
+    {
+        <p class="subtitle-muted" style="margin:0;">No completed or failed jobs in this session yet.</p>
+    }
+    else
+    {
+        <div style="overflow-x:auto;">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Status</th>
+                        <th>Type</th>
+                        <th>Task</th>
+                        <th>Result</th>
+                        <th>Finished</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var job in _completedJobs)
+                    {
+                        <tr>
+                            <td>
+                                <span class="tag @(job.Status == BackgroundJobStatus.Completed ? "tag-ok" : "tag-missing")">
+                                    @job.Status
+                                </span>
+                            </td>
+                            <td><span class="tag tag-neutral">@FormatJobType(job.JobType)</span></td>
+                            <td>
+                                @if (job.MovieId is > 0)
+                                {
+                                    <a href="/movies/@job.MovieId" style="font-weight:600; text-decoration:underline;">@job.Title</a>
+                                }
+                                else
+                                {
+                                    <strong>@job.Title</strong>
+                                }
+                            </td>
+                            <td style="font-size:0.82rem; color:var(--text-secondary);">@job.Message</td>
+                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
+                                @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+@code {
+    private List<JobProgressUpdate> _runningJobs = [];
+    private List<JobProgressUpdate> _queuedJobs = [];
+    private List<JobProgressUpdate> _completedJobs = [];
+    private bool _disposed;
+
+    protected override void OnInitialized()
+    {
+        RefreshJobs();
+        ProgressNotifier.OnProgress += HandleProgress;
+    }
+
+    private void RefreshJobs()
+    {
+        var all = JobQueue.GetRecentJobs();
+        _runningJobs = all.Where(j => j.Status == BackgroundJobStatus.Running).ToList();
+        _queuedJobs = all.Where(j => j.Status == BackgroundJobStatus.Queued).ToList();
+        _completedJobs = all
+            .Where(j => j.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
+            .ToList();
+    }
+
+    private void HandleProgress(JobProgressUpdate update)
+    {
+        if (_disposed) return;
+        RefreshJobs();
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private void ClearCompleted()
+    {
+        JobQueue.ClearCompletedJobs();
+        RefreshJobs();
+    }
+
+    private static string FormatJobType(BackgroundJobType type) => type switch
+    {
+        BackgroundJobType.LibraryScan => "Library Scan",
+        BackgroundJobType.MovieInspect => "Inspect",
+        BackgroundJobType.SubtitleFetch => "Subtitle Fetch",
+        BackgroundJobType.SubtitleSync => "Subtitle Sync",
+        BackgroundJobType.MkvCompile => "MKV Compile",
+        BackgroundJobType.PosterFetch => "Poster Fetch",
+        _ => type.ToString()
+    };
+
+    public void Dispose()
+    {
+        _disposed = true;
+        ProgressNotifier.OnProgress -= HandleProgress;
+    }
+}

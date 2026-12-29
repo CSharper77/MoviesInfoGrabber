@@ -59,11 +59,11 @@
                @oninput="OnSearchInputAsync" />
 
         <select class="select" value="@_sort" @onchange="OnSortChangedAsync">
+            <option value="@MovieSortOption.RecentlyAdded">Sort: Recently Added (Newest First)</option>
             <option value="@MovieSortOption.TitleAsc">Sort: Title (A–Z)</option>
             <option value="@MovieSortOption.TitleDesc">Sort: Title (Z–A)</option>
             <option value="@MovieSortOption.YearDesc">Sort: Year (Newest)</option>
             <option value="@MovieSortOption.YearAsc">Sort: Year (Oldest)</option>
-            <option value="@MovieSortOption.RecentlyAdded">Sort: Recently Added</option>
             <option value="@MovieSortOption.FileSizeDesc">Sort: Largest File</option>
         </select>
     </div>
@@ -187,7 +187,7 @@ else
                         }
                         else if (movie.PosterStatus == PosterStatus.TmdbCached)
                         {
-                            <span class="tag tag-info" title="Fetched from TMDB (not yet embedded in MKV)">TMDB · Pending</span>
+                            <span class="tag tag-missing" title="Fetched from TMDB (missing embedded cover in MKV)">TMDB · Pending</span>
                         }
                         else
                         {
@@ -251,7 +251,7 @@ else
 
     private string _search = string.Empty;
     private MovieFilterType _filter = MovieFilterType.All;
-    private MovieSortOption _sort = MovieSortOption.TitleAsc;
+    private MovieSortOption _sort = MovieSortOption.RecentlyAdded;
     private bool _loading = true;
     private bool _isScanning;
     private bool _disposed;

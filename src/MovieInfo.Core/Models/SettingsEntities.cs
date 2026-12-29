@@ -8,6 +8,10 @@ public class AppSettings
     public string IgnoredFoldersCsv { get; set; } = "Sample,Extras,Featurettes,@eaDir,#recycle";
     public int MinimumFileSizeMb { get; set; } = 50;
 
+    // Periodic Auto-Scan for new/deleted files
+    public bool AutoScanEnabled { get; set; } = true;
+    public int AutoScanIntervalSeconds { get; set; } = 300; // default: every 5 minutes
+
     // TMDB Configuration
     public bool TmdbEnabled { get; set; } = false;
     public string TmdbReadAccessToken { get; set; } = string.Empty;

@@ -106,6 +106,46 @@
             <span class="form-hint">Files smaller than this threshold are ignored (set 0 to include all sizes).</span>
         </div>
     </div>
+
+    <!-- Periodic Auto-Scan Schedule -->
+    <div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border-subtle);">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+            <label class="checkbox-row">
+                <input type="checkbox" @bind="_settings.AutoScanEnabled" />
+                <strong>Periodic Auto-Scan for New &amp; Deleted Files</strong>
+            </label>
+            <span class="tag @(_settings.AutoScanEnabled ? "tag-ok" : "tag-neutral")">
+                @(_settings.AutoScanEnabled ? $"Every {_settings.AutoScanIntervalSeconds}s" : "Disabled")
+            </span>
+        </div>
+
+        <div class="settings-grid">
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Scan Schedule Preset</label>
+                <select class="select" disabled="@(!_settings.AutoScanEnabled)" value="@GetAutoScanPresetValue()" @onchange="OnAutoScanPresetChanged">
+                    <option value="60">Every 1 minute (60s)</option>
+                    <option value="300">Every 5 minutes (300s)</option>
+                    <option value="900">Every 15 minutes (900s)</option>
+                    <option value="1800">Every 30 minutes (1800s)</option>
+                    <option value="3600">Every 1 hour (3600s)</option>
+                    <option value="custom">Custom (seconds)</option>
+                </select>
+                <span class="form-hint">Automatically detects newly added or deleted video files and updates the database and Dashboard live.</span>
+            </div>
+
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Interval (Seconds)</label>
+                <input class="input"
+                       type="number"
+                       min="10"
+                       max="86400"
+                       disabled="@(!_settings.AutoScanEnabled)"
+                       @bind="_settings.AutoScanIntervalSeconds"
+                       @bind:event="oninput" />
+                <span class="form-hint">Minimum 10 seconds. Changes take effect immediately after clicking Save All Settings.</span>
+            </div>
+        </div>
+    </div>
 </section>
 
 <!-- 2. Third-Party APIs -->
@@ -658,6 +698,24 @@
     private void RemoveLanguage(RequiredLanguage lang)
     {
         _requiredLanguages.Remove(lang);
+    }
+
+    private string GetAutoScanPresetValue() => _settings.AutoScanIntervalSeconds switch
+    {
+        60 => "60",
+        300 => "300",
+        900 => "900",
+        1800 => "1800",
+        3600 => "3600",
+        _ => "custom"
+    };
+
+    private void OnAutoScanPresetChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var seconds) && seconds >= 10)
+        {
+            _settings.AutoScanIntervalSeconds = seconds;
+        }
     }
 
     private async Task CheckCliToolsAsync()

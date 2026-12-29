@@ -197,4 +197,89 @@ public class DatabaseAndSettingsTests
             Assert.Equal(3, (await db.SubtitleProviders.ToListAsync()).Count);
         }
     }
+
+    [Fact]
+    public async Task DetectLibraryChangesAsync_FindsNewlyAddedAndDeletedMovies()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"movieinfo_watch_{Guid.NewGuid():N}");
+        await using var conn = new SqliteConnection("Data Source=:memory:");
+        await conn.OpenAsync();
+
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            var existingFile = Path.Combine(tempDir, "Existing.2020.mkv");
+            var newFile = Path.Combine(tempDir, "BrandNew.2025.mkv");
+            var deletedFile = Path.Combine(tempDir, "Removed.2019.mkv");
+
+            await File.WriteAllBytesAsync(existingFile, new byte[1024]);
+            await File.WriteAllBytesAsync(newFile, new byte[1024]);
+
+            var options = new DbContextOptionsBuilder<MovieInfoDbContext>()
+                .UseSqlite(conn)
+                .Options;
+            var factory = new TestDbContextFactory(options);
+            var initializer = new DatabaseInitializer(factory, NullLogger<DatabaseInitializer>.Instance);
+            await initializer.InitializeAsync();
+
+            var settingsService = new SettingsService(factory);
+            var settings = await settingsService.GetAppSettingsAsync();
+            settings.MinimumFileSizeMb = 0;
+            settings.AutoScanEnabled = true;
+            settings.AutoScanIntervalSeconds = 45;
+            await settingsService.SaveAppSettingsAsync(settings);
+
+            var reloadedSettings = await settingsService.GetAppSettingsAsync();
+            Assert.True(reloadedSettings.AutoScanEnabled);
+            Assert.Equal(45, reloadedSettings.AutoScanIntervalSeconds);
+
+            await settingsService.AddOrUpdateLibraryPathAsync(new MovieInfo.Core.Models.MediaLibraryPath
+            {
+                Label = "WatchRoot",
+                Path = tempDir,
+                RecursiveScan = true,
+                Enabled = true
+            });
+
+            await using (var db = factory.CreateDbContext())
+            {
+                db.Movies.AddRange(
+                    new MovieInfo.Core.Models.Movie
+                    {
+                        FilePath = existingFile,
+                        DirectoryPath = tempDir,
+                        FileName = Path.GetFileName(existingFile),
+                        Container = "mkv",
+                        Title = "Existing"
+                    },
+                    new MovieInfo.Core.Models.Movie
+                    {
+                        FilePath = deletedFile,
+                        DirectoryPath = tempDir,
+                        FileName = Path.GetFileName(deletedFile),
+                        Container = "mkv",
+                        Title = "Removed"
+                    });
+                await db.SaveChangesAsync();
+            }
+
+            var scanner = new LibraryScannerService(
+                factory,
+                settingsService,
+                mediaInspector: null!,
+                tmdbClient: null!,
+                dataPaths: null!,
+                NullLogger<LibraryScannerService>.Instance);
+
+            var (added, deleted) = await scanner.DetectLibraryChangesAsync();
+
+            Assert.Single(added);
+            Assert.Equal(newFile, added[0]);
+            Assert.Single(deleted);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

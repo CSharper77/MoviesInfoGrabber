@@ -11,6 +11,13 @@
 
     <nav class="nav-links">
         <NavLink class="nav-link" href="/" Match="NavLinkMatch.All">Movies Dashboard</NavLink>
+        <NavLink class="nav-link" href="/jobs">
+            Jobs
+            @if (_activeOrQueuedCount > 0)
+            {
+                <span class="tag tag-info" style="margin-left:0.35rem; padding:0.05rem 0.4rem;">@_activeOrQueuedCount</span>
+            }
+        </NavLink>
         <NavLink class="nav-link" href="/settings">Settings</NavLink>
     </nav>
 </header>
@@ -22,6 +29,10 @@
             <span class="tag @GetJobBadgeClass(_latestJob.Status)">@_latestJob.Status</span>
             <span class="job-banner-title">@_latestJob.Title</span>
             <span class="job-banner-msg">@_latestJob.Message</span>
+            @if (_queuedCount > 0)
+            {
+                <a href="/jobs" class="tag tag-warn" title="View all queued jobs">+@_queuedCount queued</a>
+            }
             <div class="progress-track">
                 <div class="progress-fill @(_latestJob.Status == BackgroundJobStatus.Failed ? "failed" : "")"
                      style="width: @(_latestJob.ProgressPercent)%"></div>
@@ -29,9 +40,10 @@
             <span style="font-size: 0.8rem; color: var(--text-secondary); min-width: 36px; text-align: right;">
                 @_latestJob.ProgressPercent%
             </span>
+            <a href="/jobs" class="btn btn-secondary btn-sm">Queue</a>
             @if (_latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
             {
-                <button class="btn btn-secondary btn-sm" @onclick="() => _showBanner = false">Dismiss</button>
+                <button type="button" class="btn btn-secondary btn-sm" @onclick="() => _showBanner = false">Dismiss</button>
             }
         </div>
     </div>
@@ -50,9 +62,12 @@
 @code {
     private JobProgressUpdate? _latestJob;
     private bool _showBanner;
+    private int _activeOrQueuedCount;
+    private int _queuedCount;
 
     protected override void OnInitialized()
     {
+        RefreshCounts();
         var active = JobQueue.GetRecentJobs()
             .FirstOrDefault(j => j.Status is BackgroundJobStatus.Running or BackgroundJobStatus.Queued);
         if (active is not null)
@@ -64,9 +79,22 @@
         ProgressNotifier.OnProgress += HandleProgress;
     }
 
+    private void RefreshCounts()
+    {
+        var jobs = JobQueue.GetRecentJobs();
+        _queuedCount = jobs.Count(j => j.Status == BackgroundJobStatus.Queued);
+        _activeOrQueuedCount = jobs.Count(j => j.Status is BackgroundJobStatus.Running or BackgroundJobStatus.Queued);
+    }
+
     private void HandleProgress(JobProgressUpdate update)
     {
-        _latestJob = update;
+        RefreshCounts();
+        // Keep displaying the actively running job in the banner if a new job was simply queued behind it
+        if (update.Status != BackgroundJobStatus.Queued || _latestJob is null ||
+            _latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+        {
+            _latestJob = update;
+        }
         _showBanner = true;
         _ = InvokeAsync(StateHasChanged);
     }
