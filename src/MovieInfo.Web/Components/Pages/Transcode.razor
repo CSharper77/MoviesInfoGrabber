@@ -72,7 +72,7 @@
                 @foreach (var m in FilteredMovies)
                 {
                     <option value="@m.Id">
-                        @m.Title @(m.Year is not null ? $"({m.Year})" : "") — @FormatHelper.FormatFileSize(m.FileSizeBytes) · @(m.ResolutionLabel ?? "?") · @(m.VideoCodec?.ToUpperInvariant() ?? "?")
+                        @FormatHelper.FormatFileSize(m.FileSizeBytes) — @m.Title @(m.Year is not null ? $"({m.Year})" : "") · @(m.ResolutionLabel ?? "?") · @FormatHelper.FormatVideoCodec(m.VideoCodec)
                     </option>
                 }
             </select>
@@ -352,7 +352,7 @@
         var settings = await SettingsService.GetAppSettingsAsync();
         _keepBackup = settings.KeepOriginalBackup;
 
-        var (movies, _, _) = await MovieQueries.GetDashboardDataAsync(null, MovieFilterType.All, MovieSortOption.RecentlyAdded);
+        var (movies, _, _) = await MovieQueries.GetDashboardDataAsync(null, MovieFilterType.All, MovieSortOption.FileSizeDesc);
         _allMovies = movies;
 
         await ProbeCodecsAsync(forceRefresh: false);

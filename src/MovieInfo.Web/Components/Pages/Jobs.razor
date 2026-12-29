@@ -60,6 +60,7 @@
                         <th>Type</th>
                         <th>Task</th>
                         <th>Progress</th>
+                        <th>Elapsed</th>
                         <th>Updated</th>
                         <th style="text-align:right;">Action</th>
                     </tr>
@@ -92,6 +93,9 @@
                                     <span style="font-size:0.8rem; color:var(--text-secondary);">@job.ProgressPercent%</span>
                                 </div>
                             </td>
+                            <td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.82rem; color:var(--text-primary);">
+                                @FormatElapsed(job)
+                            </td>
                             <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
                                 @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
                             </td>
@@ -122,6 +126,7 @@
                                 <div style="font-size:0.78rem; color:var(--text-secondary);">@job.Message</div>
                             </td>
                             <td style="color:var(--text-muted); font-size:0.8rem;">Waiting...</td>
+                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">&mdash;</td>
                             <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
                                 @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
                             </td>
@@ -156,6 +161,7 @@
                         <th>Type</th>
                         <th>Task</th>
                         <th>Result</th>
+                        <th>Elapsed</th>
                         <th>Finished</th>
                     </tr>
                 </thead>
@@ -180,6 +186,9 @@
                                 }
                             </td>
                             <td style="font-size:0.82rem; color:var(--text-secondary);">@job.Message</td>
+                            <td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.8rem; color:var(--text-secondary);">
+                                @FormatElapsed(job)
+                            </td>
                             <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
                                 @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
                             </td>
@@ -195,12 +204,18 @@
     private List<JobProgressUpdate> _runningJobs = [];
     private List<JobProgressUpdate> _queuedJobs = [];
     private List<JobProgressUpdate> _completedJobs = [];
+    private System.Threading.Timer? _elapsedTicker;
     private bool _disposed;
 
     protected override void OnInitialized()
     {
         RefreshJobs();
         ProgressNotifier.OnProgress += HandleProgress;
+        _elapsedTicker = new System.Threading.Timer(_ =>
+        {
+            if (_disposed || _runningJobs.Count == 0) return;
+            _ = InvokeAsync(StateHasChanged);
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
     }
 
     private void RefreshJobs()
@@ -244,9 +259,28 @@
         _ => type.ToString()
     };
 
+    private static string FormatElapsed(JobProgressUpdate job)
+    {
+        if (job.StartedAtUtc is null)
+            return "—";
+
+        var endUtc = job.Status == BackgroundJobStatus.Running
+            ? DateTime.UtcNow
+            : (job.CompletedAtUtc ?? job.TimestampUtc);
+
+        var elapsed = endUtc - job.StartedAtUtc.Value;
+        if (elapsed < TimeSpan.Zero)
+            elapsed = TimeSpan.Zero;
+
+        return elapsed.TotalHours >= 1
+            ? $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
+            : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+    }
+
     public void Dispose()
     {
         _disposed = true;
+        _elapsedTicker?.Dispose();
         ProgressNotifier.OnProgress -= HandleProgress;
     }
 }

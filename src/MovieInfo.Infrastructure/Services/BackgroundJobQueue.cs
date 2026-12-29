@@ -48,7 +48,23 @@ public class BackgroundJobQueue(
 
     public void UpdateState(JobProgressUpdate update)
     {
-        _recentJobs[update.JobId] = update;
+        _recentJobs.TryGetValue(update.JobId, out var existing);
+
+        var startedAt = existing?.StartedAtUtc
+                        ?? update.StartedAtUtc
+                        ?? (update.Status == BackgroundJobStatus.Running ? update.TimestampUtc : (DateTime?)null);
+
+        DateTime? completedAt = existing?.CompletedAtUtc ?? update.CompletedAtUtc;
+        if (completedAt is null && update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
+        {
+            completedAt = update.TimestampUtc;
+        }
+
+        _recentJobs[update.JobId] = update with
+        {
+            StartedAtUtc = startedAt,
+            CompletedAtUtc = completedAt
+        };
         TrimOldJobs();
     }
 

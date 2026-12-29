@@ -66,6 +66,9 @@ else
         </div>
 
         <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+            <button class="btn btn-success" disabled="@_busy" @onclick="CompileAndReplaceMkvAsync">
+                &#9881; Build MKV &amp; Replace Original
+            </button>
             <a class="btn btn-secondary" href="/transcode?movieId=@_movie.Id">
                 &#9881; Re-Encode Video
             </a>

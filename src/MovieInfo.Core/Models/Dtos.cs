@@ -138,7 +138,9 @@ public record JobProgressUpdate(
     string Title,
     string Message,
     int ProgressPercent,
-    DateTime TimestampUtc);
+    DateTime TimestampUtc,
+    DateTime? StartedAtUtc = null,
+    DateTime? CompletedAtUtc = null);
 
 public record DashboardSummary(
     int TotalMovies,
