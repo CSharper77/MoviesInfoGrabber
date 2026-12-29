@@ -77,11 +77,13 @@ public class PeriodicLibraryScanWorker(
         if (deletedIds.Count > 0) summaryParts.Add($"-{deletedIds.Count} removed");
         var changeSummary = string.Join(", ", summaryParts);
 
-        logger.LogInformation("[AutoScan] Detected library changes ({Changes}). Queuing automatic library scan...", changeSummary);
+        logger.LogInformation("[AutoScan] Detected library changes ({Changes}). Queuing incremental library sync...", changeSummary);
 
         await jobQueue.EnqueueAsync(new BackgroundJobRequest(
             Guid.NewGuid(),
             BackgroundJobType.LibraryScan,
-            $"Auto-Scan ({changeSummary})"), ct);
+            $"Auto-Scan ({changeSummary})",
+            IncrementalAddedFiles: addedFiles,
+            IncrementalDeletedMovieIds: deletedIds), ct);
     }
 }

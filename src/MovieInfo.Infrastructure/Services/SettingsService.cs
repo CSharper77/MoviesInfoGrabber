@@ -34,6 +34,7 @@ public class SettingsService(
         if (existing is null)
         {
             settings.AutoScanIntervalSeconds = Math.Max(10, settings.AutoScanIntervalSeconds);
+            settings.ScannerMaxParallelism = Math.Clamp(settings.ScannerMaxParallelism, 1, 16);
             db.AppSettings.Add(settings);
         }
         else
@@ -42,6 +43,7 @@ public class SettingsService(
             existing.MinimumFileSizeMb = Math.Max(0, settings.MinimumFileSizeMb);
             existing.AutoScanEnabled = settings.AutoScanEnabled;
             existing.AutoScanIntervalSeconds = Math.Max(10, settings.AutoScanIntervalSeconds);
+            existing.ScannerMaxParallelism = Math.Clamp(settings.ScannerMaxParallelism, 1, 16);
             existing.TmdbEnabled = settings.TmdbEnabled;
             existing.TmdbReadAccessToken = settings.TmdbReadAccessToken.Trim();
             existing.DefaultSubtitleLanguageCode = LanguageCodes.NormalizeToIso1(settings.DefaultSubtitleLanguageCode);
@@ -58,8 +60,9 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
-        logger?.LogInformation("[Settings] Saved AppSettings (AutoScan={AutoScan}/{Interval}s, TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
+        logger?.LogInformation("[Settings] Saved AppSettings (AutoScan={AutoScan}/{Interval}s, ParallelWorkers={Workers}, TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
             settings.AutoScanEnabled, Math.Max(10, settings.AutoScanIntervalSeconds),
+            Math.Clamp(settings.ScannerMaxParallelism, 1, 16),
             settings.TmdbEnabled, settings.DefaultSubtitleLanguageCode, settings.DefaultSyncEngine, settings.MinimumFileSizeMb);
     }
 

@@ -11,6 +11,7 @@ public class AppSettings
     // Periodic Auto-Scan for new/deleted files
     public bool AutoScanEnabled { get; set; } = true;
     public int AutoScanIntervalSeconds { get; set; } = 300; // default: every 5 minutes
+    public int ScannerMaxParallelism { get; set; } = 4;     // concurrent workers during scan (1..16)
 
     // TMDB Configuration
     public bool TmdbEnabled { get; set; } = false;

@@ -52,8 +52,22 @@ public class BackgroundJobWorker(
                 var scanner = scope.ServiceProvider.GetRequiredService<ILibraryScanner>();
                 var progress = new InlineProgress<(int Percent, string Message)>(p =>
                     ReportAsync(job, BackgroundJobStatus.Running, p.Percent, p.Message, ct).GetAwaiter().GetResult());
-                await scanner.ScanAllLibrariesAsync(job.JobId, progress, ct);
-                await ReportAsync(job, BackgroundJobStatus.Completed, 100, "Library scan finished.", ct);
+
+                if (job.IncrementalAddedFiles is not null || job.IncrementalDeletedMovieIds is not null)
+                {
+                    await scanner.SyncLibraryChangesAsync(
+                        job.JobId,
+                        job.IncrementalAddedFiles ?? [],
+                        job.IncrementalDeletedMovieIds ?? [],
+                        progress,
+                        ct);
+                    await ReportAsync(job, BackgroundJobStatus.Completed, 100, "Incremental auto-scan finished.", ct);
+                }
+                else
+                {
+                    await scanner.ScanAllLibrariesAsync(job.JobId, progress, ct);
+                    await ReportAsync(job, BackgroundJobStatus.Completed, 100, "Library scan finished.", ct);
+                }
                 break;
             }
 

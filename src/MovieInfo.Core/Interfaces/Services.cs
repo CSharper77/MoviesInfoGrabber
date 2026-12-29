@@ -55,6 +55,7 @@ public interface IMediaInspector
         string mediaFilePath,
         int streamIndex,
         string outputImagePath,
+        int? mkvAttachmentId = null,
         CancellationToken cancellationToken = default);
 
     Task<string?> ExtractSubtitleAsVttAsync(
@@ -135,6 +136,13 @@ public interface ILibraryScanner
         IProgress<(int Percent, string Message)>? progress = null,
         CancellationToken cancellationToken = default);
 
+    Task SyncLibraryChangesAsync(
+        Guid jobId,
+        IReadOnlyList<string> addedFiles,
+        IReadOnlyList<int> deletedMovieIds,
+        IProgress<(int Percent, string Message)>? progress = null,
+        CancellationToken cancellationToken = default);
+
     Task<Movie?> InspectMovieAsync(
         int movieId,
         bool fetchTmdbIfMissing = true,
@@ -176,7 +184,9 @@ public record BackgroundJobRequest(
     int? MovieId = null,
     int? SubtitleTrackId = null,
     SyncEnginePreference? SyncEngineOverride = null,
-    MkvMuxRequest? MuxRequest = null);
+    MkvMuxRequest? MuxRequest = null,
+    List<string>? IncrementalAddedFiles = null,
+    List<int>? IncrementalDeletedMovieIds = null);
 
 public interface IJobProgressNotifier
 {

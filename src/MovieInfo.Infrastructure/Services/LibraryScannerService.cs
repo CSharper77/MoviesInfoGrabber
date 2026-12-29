@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using MovieInfo.Core.Interfaces;
@@ -21,6 +22,9 @@ public class LibraryScannerService(
     };
 
     private static readonly string[] SubtitleSubfolderNames = ["Subs", "Subtitles", "Sub"];
+
+    // Serialize short SQLite commits across parallel scanner workers so we never hit SQLITE_BUSY
+    private static readonly SemaphoreSlim SqliteWriteGate = new(1, 1);
 
     public async Task<(List<string> AddedFiles, List<int> DeletedMovieIds)> DetectLibraryChangesAsync(
         CancellationToken cancellationToken = default)
@@ -79,18 +83,54 @@ public class LibraryScannerService(
         return (added, deleted);
     }
 
+    public async Task SyncLibraryChangesAsync(
+        Guid jobId,
+        IReadOnlyList<string> addedFiles,
+        IReadOnlyList<int> deletedMovieIds,
+        IProgress<(int Percent, string Message)>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var sw = Stopwatch.StartNew();
+        var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
+        var maxParallel = Math.Clamp(settings.ScannerMaxParallelism, 1, 16);
+
+        logger.LogInformation("[Scanner] Starting incremental sync (JobId={JobId}, +{Added} new, -{Deleted} removed, workers={Workers})",
+            jobId, addedFiles.Count, deletedMovieIds.Count, maxParallel);
+
+        if (deletedMovieIds.Count > 0)
+        {
+            progress?.Report((10, $"Removing {deletedMovieIds.Count} deleted movie(s) from database..."));
+            await DeleteMoviesByIdsAsync(deletedMovieIds, cancellationToken);
+        }
+
+        if (addedFiles.Count == 0)
+        {
+            progress?.Report((100, $"Auto-scan complete. Removed {deletedMovieIds.Count} deleted movie(s)."));
+            return;
+        }
+
+        await ProcessFilesInParallelAsync(addedFiles, settings, maxParallel, progress, cancellationToken);
+
+        sw.Stop();
+        logger.LogInformation("[Scanner] Incremental sync completed in {ElapsedMs} ms (+{Added}, -{Deleted}).",
+            sw.ElapsedMilliseconds, addedFiles.Count, deletedMovieIds.Count);
+        progress?.Report((100, $"Auto-scan complete (+{addedFiles.Count} new, -{deletedMovieIds.Count} removed in {sw.Elapsed.TotalSeconds:0.0}s)."));
+    }
+
     public async Task ScanAllLibrariesAsync(
         Guid jobId,
         IProgress<(int Percent, string Message)>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        var sw = Stopwatch.StartNew();
         var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
+        var maxParallel = Math.Clamp(settings.ScannerMaxParallelism, 1, 16);
         var libraryPaths = (await settingsService.GetLibraryPathsAsync(cancellationToken))
             .Where(p => p.Enabled)
             .ToList();
 
-        logger.LogInformation("[Scanner] Starting library scan (JobId={JobId}). Enabled paths: {Paths}",
-            jobId, string.Join(", ", libraryPaths.Select(p => p.Path)));
+        logger.LogInformation("[Scanner] Starting full library scan (JobId={JobId}, workers={Workers}). Enabled paths: {Paths}",
+            jobId, maxParallel, string.Join(", ", libraryPaths.Select(p => p.Path)));
 
         if (libraryPaths.Count == 0)
         {
@@ -111,7 +151,7 @@ public class LibraryScannerService(
             cancellationToken.ThrowIfCancellationRequested();
             if (!Directory.Exists(lib.Path))
             {
-                logger.LogWarning("Configured media path does not exist or is unmounted: {Path}", lib.Path);
+                logger.LogWarning("[Scanner] Configured media path does not exist or is unmounted: {Path}", lib.Path);
                 continue;
             }
 
@@ -124,7 +164,8 @@ public class LibraryScannerService(
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        logger.LogInformation("Discovered {Count} video files across {Roots} accessible library roots.", uniqueFiles.Count, accessibleRoots.Count);
+        logger.LogInformation("[Scanner] Discovered {Count} video files across {Roots} accessible root(s) in {Ms} ms.",
+            uniqueFiles.Count, accessibleRoots.Count, sw.ElapsedMilliseconds);
 
         if (uniqueFiles.Count == 0)
         {
@@ -133,28 +174,49 @@ public class LibraryScannerService(
             return;
         }
 
-        for (var i = 0; i < uniqueFiles.Count; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var filePath = uniqueFiles[i];
-            var fileName = Path.GetFileName(filePath);
-            var startPct = (int)Math.Round((i / (double)uniqueFiles.Count) * 95.0);
-            progress?.Report((Math.Max(2, startPct), $"Scanning ({i + 1}/{uniqueFiles.Count}): {fileName}"));
+        await ProcessFilesInParallelAsync(uniqueFiles, settings, maxParallel, progress, cancellationToken);
+        await PruneRemovedMoviesAsync(accessibleRoots, uniqueFiles, cancellationToken);
 
+        sw.Stop();
+        logger.LogInformation("[Scanner] Full library scan finished {Count} movie(s) in {Sec:0.00}s using {Workers} worker(s).",
+            uniqueFiles.Count, sw.Elapsed.TotalSeconds, maxParallel);
+        progress?.Report((100, $"Library scan complete. Processed {uniqueFiles.Count} movie{(uniqueFiles.Count == 1 ? "" : "s")} in {sw.Elapsed.TotalSeconds:0.0}s."));
+    }
+
+    private async Task ProcessFilesInParallelAsync(
+        IReadOnlyList<string> files,
+        AppSettings settings,
+        int maxParallelism,
+        IProgress<(int Percent, string Message)>? progress,
+        CancellationToken cancellationToken)
+    {
+        var total = files.Count;
+        var completed = 0;
+
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = maxParallelism,
+            CancellationToken = cancellationToken
+        };
+
+        await Parallel.ForEachAsync(files, parallelOptions, async (filePath, ct) =>
+        {
+            var fileName = Path.GetFileName(filePath);
             try
             {
-                var scanned = await UpsertAndInspectFileAsync(filePath, settings, fetchTmdbIfMissing: true, cancellationToken);
-                var donePct = (int)Math.Round(((i + 1) / (double)uniqueFiles.Count) * 95.0);
-                progress?.Report((donePct, $"Indexed ({i + 1}/{uniqueFiles.Count}): {scanned.Title}"));
+                var scanned = await UpsertAndInspectFileAsync(filePath, settings, fetchTmdbIfMissing: true, ct);
+                var doneCount = Interlocked.Increment(ref completed);
+                var pct = (int)Math.Round((doneCount / (double)total) * 95.0);
+                progress?.Report((Math.Max(2, pct), $"Indexed ({doneCount}/{total}): {scanned.Title}"));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.LogError(ex, "Error scanning file '{FilePath}'", filePath);
+                var doneCount = Interlocked.Increment(ref completed);
+                logger.LogError(ex, "[Scanner] Error scanning file '{FilePath}' ({Done}/{Total})", filePath, doneCount, total);
+                var pct = (int)Math.Round((doneCount / (double)total) * 95.0);
+                progress?.Report((Math.Max(2, pct), $"Error scanning ({doneCount}/{total}): {fileName}"));
             }
-        }
-
-        await PruneRemovedMoviesAsync(accessibleRoots, uniqueFiles, cancellationToken);
-        progress?.Report((100, $"Library scan complete. Processed {uniqueFiles.Count} movie{(uniqueFiles.Count == 1 ? "" : "s")}."));
+        });
     }
 
     public async Task<Movie?> InspectMovieAsync(
@@ -179,204 +241,360 @@ public class LibraryScannerService(
         bool forceReinspect = false)
     {
         var fi = new FileInfo(filePath);
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
 
-        var movie = await db.Movies
-            .AsSplitQuery()
-            .Include(m => m.VideoTracks)
-            .Include(m => m.AudioTracks)
-            .Include(m => m.SubtitleTracks)
-            .FirstOrDefaultAsync(m => m.FilePath == filePath, cancellationToken);
-
-        var isNew = movie is null;
-        if (movie is null)
+        // Step 1: Fast read of existing movie snapshot (no lock needed under WAL)
+        Movie? snapshot;
+        await using (var readDb = await dbFactory.CreateDbContextAsync(cancellationToken))
         {
-            var parsed = MovieFilenameParser.Parse(filePath);
-            movie = new Movie
+            snapshot = await readDb.Movies
+                .AsNoTracking()
+                .FirstOrDefaultAsync(m => m.FilePath == filePath, cancellationToken);
+        }
+
+        var isNew = snapshot is null;
+        var parsedTitle = isNew ? MovieFilenameParser.Parse(filePath) : new ParsedMovieTitle(snapshot!.Title, snapshot.Year);
+
+        // Ensure new movie row exists first so we have a stable Movie.Id for poster cache filenames
+        int movieId;
+        if (isNew)
+        {
+            await SqliteWriteGate.WaitAsync(cancellationToken);
+            try
             {
-                FilePath = filePath,
-                DirectoryPath = fi.DirectoryName ?? string.Empty,
-                FileName = fi.Name,
-                Container = fi.Extension.TrimStart('.').ToLowerInvariant(),
-                FileSizeBytes = fi.Length,
-                FileLastWriteUtc = fi.LastWriteTimeUtc,
-                Title = parsed.Title,
-                Year = parsed.Year,
-                AddedAtUtc = DateTime.UtcNow,
-                LastScannedAtUtc = DateTime.UtcNow
-            };
-            db.Movies.Add(movie);
-            await db.SaveChangesAsync(cancellationToken);
+                await using var insertDb = await dbFactory.CreateDbContextAsync(cancellationToken);
+                var raceCheck = await insertDb.Movies.FirstOrDefaultAsync(m => m.FilePath == filePath, cancellationToken);
+                if (raceCheck is not null)
+                {
+                    movieId = raceCheck.Id;
+                    snapshot = raceCheck;
+                    isNew = false;
+                }
+                else
+                {
+                    var newEntity = new Movie
+                    {
+                        FilePath = filePath,
+                        DirectoryPath = fi.DirectoryName ?? string.Empty,
+                        FileName = fi.Name,
+                        Container = fi.Extension.TrimStart('.').ToLowerInvariant(),
+                        FileSizeBytes = fi.Length,
+                        FileLastWriteUtc = fi.LastWriteTimeUtc,
+                        Title = parsedTitle.Title,
+                        Year = parsedTitle.Year,
+                        AddedAtUtc = DateTime.UtcNow,
+                        LastScannedAtUtc = DateTime.UtcNow
+                    };
+                    insertDb.Movies.Add(newEntity);
+                    await insertDb.SaveChangesAsync(cancellationToken);
+                    movieId = newEntity.Id;
+                    snapshot = newEntity;
+                }
+            }
+            finally
+            {
+                SqliteWriteGate.Release();
+            }
+        }
+        else
+        {
+            movieId = snapshot!.Id;
         }
 
         var fileChanged = isNew ||
                           forceReinspect ||
-                          movie.FileSizeBytes != fi.Length ||
-                          movie.FileLastWriteUtc != fi.LastWriteTimeUtc ||
-                          movie.LastInspectedAtUtc is null;
+                          snapshot!.FileSizeBytes != fi.Length ||
+                          snapshot.FileLastWriteUtc != fi.LastWriteTimeUtc ||
+                          snapshot.LastInspectedAtUtc is null;
 
-        movie.DirectoryPath = fi.DirectoryName ?? string.Empty;
-        movie.FileName = fi.Name;
-        movie.Container = fi.Extension.TrimStart('.').ToLowerInvariant();
-        movie.FileSizeBytes = fi.Length;
-        movie.FileLastWriteUtc = fi.LastWriteTimeUtc;
-        movie.LastScannedAtUtc = DateTime.UtcNow;
-
-        if (string.IsNullOrWhiteSpace(movie.OpenSubtitlesHash) || fileChanged)
+        // Step 2: Run ALL heavy I/O, CLI (mkvmerge/ffprobe/mkvextract), hashing, and TMDB HTTP calls in parallel (outside DB lock!)
+        string? computedHash = snapshot!.OpenSubtitlesHash;
+        if (string.IsNullOrWhiteSpace(computedHash) || fileChanged)
         {
-            movie.OpenSubtitlesHash = await OpenSubtitlesHasher.ComputeHashAsync(filePath, cancellationToken);
+            computedHash = await OpenSubtitlesHasher.ComputeHashAsync(filePath, cancellationToken);
         }
+
+        MediaInspectionResult? inspection = null;
+        string? extractedEmbeddedPosterPath = snapshot.EmbeddedPosterCachePath;
+        bool embeddedPosterUpdated = false;
 
         if (fileChanged)
         {
-            var inspection = await mediaInspector.InspectAsync(filePath, cancellationToken);
+            inspection = await mediaInspector.InspectAsync(filePath, cancellationToken);
             if (inspection.Success)
             {
                 logger.LogInformation(
                     "[Scanner] Inspected '{File}': Video={V}, Audio={A}, EmbeddedSubs={S}, EmbeddedCover={HasCover}, Duration={Dur:0}s",
                     fi.Name, inspection.VideoStreams.Count, inspection.AudioStreams.Count,
                     inspection.SubtitleStreams.Count, inspection.CoverAttachment is not null, inspection.DurationSeconds ?? 0);
-                movie.DurationSeconds = inspection.DurationSeconds;
-                movie.LastError = null;
-                movie.LastInspectedAtUtc = DateTime.UtcNow;
 
-                // Replace Video Tracks
-                db.MovieVideoTracks.RemoveRange(movie.VideoTracks);
-                movie.VideoTracks.Clear();
-                foreach (var v in inspection.VideoStreams)
-                {
-                    movie.VideoTracks.Add(new MovieVideoTrack
-                    {
-                        MovieId = movie.Id,
-                        StreamIndex = v.StreamIndex,
-                        Codec = v.Codec,
-                        Profile = v.Profile,
-                        Width = v.Width,
-                        Height = v.Height,
-                        FrameRate = v.FrameRate,
-                        PixelFormat = v.PixelFormat,
-                        Title = v.Title,
-                        IsDefault = v.IsDefault
-                    });
-                }
-
-                var primaryVideo = inspection.VideoStreams.FirstOrDefault();
-                if (primaryVideo is not null)
-                {
-                    movie.Width = primaryVideo.Width;
-                    movie.Height = primaryVideo.Height;
-                    movie.VideoCodec = primaryVideo.Codec;
-                    movie.ResolutionLabel = FormatHelper.GetResolutionLabel(primaryVideo.Width, primaryVideo.Height);
-                }
-
-                // Replace Audio Tracks
-                db.MovieAudioTracks.RemoveRange(movie.AudioTracks);
-                movie.AudioTracks.Clear();
-                foreach (var a in inspection.AudioStreams)
-                {
-                    movie.AudioTracks.Add(new MovieAudioTrack
-                    {
-                        MovieId = movie.Id,
-                        StreamIndex = a.StreamIndex,
-                        Codec = a.Codec,
-                        LanguageCode = a.LanguageCode,
-                        LanguageName = LanguageCodes.GetDisplayName(a.LanguageCode),
-                        Channels = a.Channels,
-                        ChannelLayout = a.ChannelLayout,
-                        Title = a.Title,
-                        IsDefault = a.IsDefault
-                    });
-                }
-
-                // Replace Embedded Subtitle Tracks (preserve external tracks)
-                var oldEmbedded = movie.SubtitleTracks.Where(s => s.SourceType == SubtitleSourceType.Embedded).ToList();
-                db.MovieSubtitleTracks.RemoveRange(oldEmbedded);
-                foreach (var old in oldEmbedded) movie.SubtitleTracks.Remove(old);
-
-                foreach (var s in inspection.SubtitleStreams)
-                {
-                    movie.SubtitleTracks.Add(new MovieSubtitleTrack
-                    {
-                        MovieId = movie.Id,
-                        SourceType = SubtitleSourceType.Embedded,
-                        StreamIndex = s.StreamIndex,
-                        TrackOrder = s.SubtitleOrder,
-                        Codec = s.Codec,
-                        LanguageCode = s.LanguageCode,
-                        LanguageName = LanguageCodes.GetDisplayName(s.LanguageCode),
-                        Title = s.Title,
-                        IsDefault = s.IsDefault,
-                        IsForced = s.IsForced,
-                        IncludeInMux = true,
-                        SyncState = SubtitleSyncState.Synced
-                    });
-                }
-
-                // Extract Embedded Cover Attachment if present
                 if (inspection.CoverAttachment is not null)
                 {
                     var ext = GetPosterExt(inspection.CoverAttachment.MimeType, inspection.CoverAttachment.FileName);
-                    var embeddedPath = dataPaths.GetEmbeddedPosterPath(movie.Id, ext);
+                    var embeddedPath = dataPaths.GetEmbeddedPosterPath(movieId, ext);
                     var extracted = await mediaInspector.ExtractCoverAttachmentAsync(
                         filePath,
                         inspection.CoverAttachment.StreamIndex,
                         embeddedPath,
+                        inspection.CoverAttachment.MkvAttachmentId,
                         cancellationToken);
 
                     if (extracted)
                     {
-                        movie.EmbeddedPosterCachePath = embeddedPath;
-                        movie.PosterStatus = PosterStatus.Embedded;
-                        movie.PosterUpdatedAtUtc = DateTime.UtcNow;
+                        extractedEmbeddedPosterPath = embeddedPath;
+                        embeddedPosterUpdated = true;
+                    }
+                    else
+                    {
+                        extractedEmbeddedPosterPath = null;
                     }
                 }
                 else
                 {
-                    movie.EmbeddedPosterCachePath = null;
-                    movie.PosterStatus = !string.IsNullOrWhiteSpace(movie.TmdbPosterCachePath) && File.Exists(movie.TmdbPosterCachePath)
-                        ? PosterStatus.TmdbCached
-                        : PosterStatus.None;
+                    extractedEmbeddedPosterPath = null;
                 }
             }
-            else
-            {
-                movie.LastError = inspection.Error;
-            }
         }
 
-        // Always sync companion external .srt files in folder and Subs/ subfolders
-        SyncExternalSubtitles(db, movie);
+        var companionSrts = DiscoverCompanionSrtFiles(filePath);
 
-        // Fetch TMDB metadata & poster if TMDB is enabled and we need metadata or a poster
+        // TMDB lookup only when enabled AND (new/forced OR missing metadata/poster on first check)
+        TmdbMovieMatch? tmdbMatch = null;
+        string? downloadedTmdbPosterPath = snapshot.TmdbPosterCachePath;
+        string? tmdbRemotePosterPath = snapshot.TmdbPosterRemotePath;
+        bool tmdbPosterUpdated = false;
+
+        var hasEmbeddedNow = !string.IsNullOrWhiteSpace(extractedEmbeddedPosterPath) && File.Exists(extractedEmbeddedPosterPath);
+        var hasTmdbPosterNow = !string.IsNullOrWhiteSpace(downloadedTmdbPosterPath) && File.Exists(downloadedTmdbPosterPath);
+
         if (fetchTmdbIfMissing && settings.TmdbEnabled && !string.IsNullOrWhiteSpace(settings.TmdbReadAccessToken))
         {
-            var needsMetadata = movie.TmdbId is null || string.IsNullOrWhiteSpace(movie.ImdbId);
-            var needsPoster = !movie.HasAnyPoster;
+            var shouldQueryTmdb = isNew || forceReinspect ||
+                                  (snapshot.TmdbId is > 0 && (string.IsNullOrWhiteSpace(snapshot.ImdbId) || (!hasEmbeddedNow && !hasTmdbPosterNow)));
 
-            if (needsMetadata || needsPoster)
+            if (shouldQueryTmdb)
             {
-                await EnrichFromTmdbAsync(movie, settings.TmdbReadAccessToken, cancellationToken);
+                (tmdbMatch, var savedPath, var remotePath) = await FetchTmdbInfoAsync(
+                    movieId,
+                    snapshot.TmdbId,
+                    parsedTitle.Title,
+                    parsedTitle.Year,
+                    hasTmdbPosterNow,
+                    settings.TmdbReadAccessToken,
+                    cancellationToken);
+
+                if (!string.IsNullOrWhiteSpace(savedPath))
+                {
+                    downloadedTmdbPosterPath = savedPath;
+                    tmdbRemotePosterPath = remotePath;
+                    tmdbPosterUpdated = true;
+                }
             }
         }
 
-        // Ensure PosterStatus reflects actual cached files
-        if (!string.IsNullOrWhiteSpace(movie.EmbeddedPosterCachePath) && File.Exists(movie.EmbeddedPosterCachePath))
-            movie.PosterStatus = PosterStatus.Embedded;
-        else if (!string.IsNullOrWhiteSpace(movie.TmdbPosterCachePath) && File.Exists(movie.TmdbPosterCachePath))
-            movie.PosterStatus = PosterStatus.TmdbCached;
-        else
-            movie.PosterStatus = PosterStatus.None;
+        // Step 3: Fast serialized SQLite commit (~2ms)
+        await SqliteWriteGate.WaitAsync(cancellationToken);
+        try
+        {
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+            var movie = await db.Movies
+                .AsSplitQuery()
+                .Include(m => m.VideoTracks)
+                .Include(m => m.AudioTracks)
+                .Include(m => m.SubtitleTracks)
+                .FirstOrDefaultAsync(m => m.Id == movieId, cancellationToken);
 
-        await db.SaveChangesAsync(cancellationToken);
-        return movie;
+            if (movie is null)
+                return snapshot;
+
+            movie.DirectoryPath = fi.DirectoryName ?? string.Empty;
+            movie.FileName = fi.Name;
+            movie.Container = fi.Extension.TrimStart('.').ToLowerInvariant();
+            movie.FileSizeBytes = fi.Length;
+            movie.FileLastWriteUtc = fi.LastWriteTimeUtc;
+            movie.LastScannedAtUtc = DateTime.UtcNow;
+            movie.OpenSubtitlesHash = computedHash;
+
+            if (inspection is not null)
+            {
+                if (inspection.Success)
+                {
+                    movie.DurationSeconds = inspection.DurationSeconds;
+                    movie.LastError = null;
+                    movie.LastInspectedAtUtc = DateTime.UtcNow;
+
+                    db.MovieVideoTracks.RemoveRange(movie.VideoTracks);
+                    movie.VideoTracks.Clear();
+                    foreach (var v in inspection.VideoStreams)
+                    {
+                        movie.VideoTracks.Add(new MovieVideoTrack
+                        {
+                            MovieId = movie.Id,
+                            StreamIndex = v.StreamIndex,
+                            Codec = v.Codec,
+                            Profile = v.Profile,
+                            Width = v.Width,
+                            Height = v.Height,
+                            FrameRate = v.FrameRate,
+                            PixelFormat = v.PixelFormat,
+                            Title = v.Title,
+                            IsDefault = v.IsDefault
+                        });
+                    }
+
+                    var primaryVideo = inspection.VideoStreams.FirstOrDefault();
+                    if (primaryVideo is not null)
+                    {
+                        movie.Width = primaryVideo.Width;
+                        movie.Height = primaryVideo.Height;
+                        movie.VideoCodec = primaryVideo.Codec;
+                        movie.ResolutionLabel = FormatHelper.GetResolutionLabel(primaryVideo.Width, primaryVideo.Height);
+                    }
+
+                    db.MovieAudioTracks.RemoveRange(movie.AudioTracks);
+                    movie.AudioTracks.Clear();
+                    foreach (var a in inspection.AudioStreams)
+                    {
+                        movie.AudioTracks.Add(new MovieAudioTrack
+                        {
+                            MovieId = movie.Id,
+                            StreamIndex = a.StreamIndex,
+                            Codec = a.Codec,
+                            LanguageCode = a.LanguageCode,
+                            LanguageName = LanguageCodes.GetDisplayName(a.LanguageCode),
+                            Channels = a.Channels,
+                            ChannelLayout = a.ChannelLayout,
+                            Title = a.Title,
+                            IsDefault = a.IsDefault
+                        });
+                    }
+
+                    var oldEmbedded = movie.SubtitleTracks.Where(s => s.SourceType == SubtitleSourceType.Embedded).ToList();
+                    db.MovieSubtitleTracks.RemoveRange(oldEmbedded);
+                    foreach (var old in oldEmbedded) movie.SubtitleTracks.Remove(old);
+
+                    foreach (var s in inspection.SubtitleStreams)
+                    {
+                        movie.SubtitleTracks.Add(new MovieSubtitleTrack
+                        {
+                            MovieId = movie.Id,
+                            SourceType = SubtitleSourceType.Embedded,
+                            StreamIndex = s.StreamIndex,
+                            TrackOrder = s.SubtitleOrder,
+                            Codec = s.Codec,
+                            LanguageCode = s.LanguageCode,
+                            LanguageName = LanguageCodes.GetDisplayName(s.LanguageCode),
+                            Title = s.Title,
+                            IsDefault = s.IsDefault,
+                            IsForced = s.IsForced,
+                            IncludeInMux = true,
+                            SyncState = SubtitleSyncState.Synced
+                        });
+                    }
+
+                    movie.EmbeddedPosterCachePath = extractedEmbeddedPosterPath;
+                    if (embeddedPosterUpdated)
+                        movie.PosterUpdatedAtUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    movie.LastError = inspection.Error;
+                }
+            }
+
+            SyncExternalSubtitles(db, movie, companionSrts);
+
+            if (tmdbMatch is not null)
+            {
+                movie.TmdbId = tmdbMatch.TmdbId;
+                if (!string.IsNullOrWhiteSpace(tmdbMatch.ImdbId))
+                    movie.ImdbId = tmdbMatch.ImdbId;
+                if (!string.IsNullOrWhiteSpace(tmdbMatch.Overview))
+                    movie.Overview = tmdbMatch.Overview;
+                if (tmdbMatch.Rating > 0)
+                    movie.Rating = Math.Round(tmdbMatch.Rating, 1);
+                if (movie.Year is null && tmdbMatch.Year is not null)
+                    movie.Year = tmdbMatch.Year;
+            }
+
+            if (tmdbPosterUpdated)
+            {
+                movie.TmdbPosterRemotePath = tmdbRemotePosterPath;
+                movie.TmdbPosterCachePath = downloadedTmdbPosterPath;
+                movie.PosterUpdatedAtUtc = DateTime.UtcNow;
+            }
+
+            if (!string.IsNullOrWhiteSpace(movie.EmbeddedPosterCachePath) && File.Exists(movie.EmbeddedPosterCachePath))
+                movie.PosterStatus = PosterStatus.Embedded;
+            else if (!string.IsNullOrWhiteSpace(movie.TmdbPosterCachePath) && File.Exists(movie.TmdbPosterCachePath))
+                movie.PosterStatus = PosterStatus.TmdbCached;
+            else
+                movie.PosterStatus = PosterStatus.None;
+
+            await db.SaveChangesAsync(cancellationToken);
+            return movie;
+        }
+        finally
+        {
+            SqliteWriteGate.Release();
+        }
     }
 
-    private void SyncExternalSubtitles(MovieInfoDbContext db, Movie movie)
+    private async Task<(TmdbMovieMatch? Match, string? LocalPosterPath, string? RemotePosterPath)> FetchTmdbInfoAsync(
+        int movieId,
+        int? existingTmdbId,
+        string title,
+        int? year,
+        bool alreadyHasTmdbPoster,
+        string token,
+        CancellationToken cancellationToken)
     {
-        var discoveredSrtFiles = DiscoverCompanionSrtFiles(movie.FilePath);
+        TmdbMovieMatch? match = null;
+
+        if (existingTmdbId is > 0)
+        {
+            match = await tmdbClient.GetMovieDetailsAsync(token, existingTmdbId.Value, cancellationToken);
+        }
+        else
+        {
+            var results = await tmdbClient.SearchMoviesAsync(token, title, year, cancellationToken);
+            if (results.Count == 0 && year is not null)
+            {
+                results = await tmdbClient.SearchMoviesAsync(token, title, null, cancellationToken);
+            }
+
+            var top = results.FirstOrDefault();
+            if (top is not null)
+            {
+                match = await tmdbClient.GetMovieDetailsAsync(token, top.TmdbId, cancellationToken) ?? top;
+            }
+        }
+
+        if (match is null)
+        {
+            logger.LogInformation("[TMDB] No match found for '{Title}' ({Year})", title, year);
+            return (null, null, null);
+        }
+
+        logger.LogInformation("[TMDB] Matched '{Title}' ({Year}) -> TMDB #{TmdbId}, IMDb={ImdbId}",
+            title, year, match.TmdbId, match.ImdbId ?? "n/a");
+
+        if (!alreadyHasTmdbPoster && !string.IsNullOrWhiteSpace(match.PosterPath))
+        {
+            var localPath = dataPaths.GetTmdbPosterPath(movieId, ".jpg");
+            var saved = await tmdbClient.DownloadPosterAsync(match.PosterPath, localPath, cancellationToken);
+            if (saved is not null)
+            {
+                return (match, saved, match.PosterPath);
+            }
+        }
+
+        return (match, null, null);
+    }
+
+    private static void SyncExternalSubtitles(MovieInfoDbContext db, Movie movie, List<string> discoveredSrtFiles)
+    {
         var discoveredSet = discoveredSrtFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // Remove stale external subtitles no longer on disk
         var stale = movie.SubtitleTracks
             .Where(s => s.SourceType != SubtitleSourceType.Embedded &&
                         (string.IsNullOrWhiteSpace(s.ExternalFilePath) || !discoveredSet.Contains(s.ExternalFilePath)))
@@ -425,9 +643,6 @@ public class LibraryScannerService(
 
         var movieBaseName = Path.GetFileNameWithoutExtension(movieFilePath);
 
-        // Check how many video files live in this same folder:
-        // If it's a dedicated movie folder (1 video file), all .srt files in folder and Subs/ belong to it.
-        // If it's a shared folder (multiple video files), only match .srt files starting with movieBaseName (or inside Subs/<movieBaseName>/).
         var siblingVideos = Directory.EnumerateFiles(dir)
             .Count(f => VideoExtensions.Contains(Path.GetExtension(f)));
         var isDedicatedFolder = siblingVideos <= 1;
@@ -453,7 +668,6 @@ public class LibraryScannerService(
             }
             else
             {
-                // Match files matching movie base name or subfolder named after the movie
                 foreach (var file in Directory.EnumerateFiles(subDir, "*.srt", SearchOption.AllDirectories))
                 {
                     var srtName = Path.GetFileNameWithoutExtension(file);
@@ -470,61 +684,32 @@ public class LibraryScannerService(
         return results.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x).ToList();
     }
 
-    private async Task EnrichFromTmdbAsync(Movie movie, string token, CancellationToken cancellationToken)
+    private async Task DeleteMoviesByIdsAsync(IReadOnlyList<int> movieIds, CancellationToken cancellationToken)
     {
-        TmdbMovieMatch? match = null;
-
-        if (movie.TmdbId is > 0)
-        {
-            match = await tmdbClient.GetMovieDetailsAsync(token, movie.TmdbId.Value, cancellationToken);
-        }
-        else
-        {
-            var results = await tmdbClient.SearchMoviesAsync(token, movie.Title, movie.Year, cancellationToken);
-            if (results.Count == 0 && movie.Year is not null)
-            {
-                results = await tmdbClient.SearchMoviesAsync(token, movie.Title, null, cancellationToken);
-            }
-
-            var top = results.FirstOrDefault();
-            if (top is not null)
-            {
-                match = await tmdbClient.GetMovieDetailsAsync(token, top.TmdbId, cancellationToken) ?? top;
-            }
-        }
-
-        if (match is null)
-        {
-            logger.LogInformation("[TMDB] No match found for '{Title}' ({Year})", movie.Title, movie.Year);
+        if (movieIds.Count == 0)
             return;
-        }
 
-        logger.LogInformation("[TMDB] Matched '{Title}' ({Year}) -> TMDB #{TmdbId}, IMDb={ImdbId}",
-            movie.Title, movie.Year, match.TmdbId, match.ImdbId ?? "n/a");
-
-        movie.TmdbId = match.TmdbId;
-        if (!string.IsNullOrWhiteSpace(match.ImdbId))
-            movie.ImdbId = match.ImdbId;
-        if (!string.IsNullOrWhiteSpace(match.Overview))
-            movie.Overview = match.Overview;
-        if (match.Rating > 0)
-            movie.Rating = Math.Round(match.Rating, 1);
-        if (movie.Year is null && match.Year is not null)
-            movie.Year = match.Year;
-
-        if (!string.IsNullOrWhiteSpace(match.PosterPath) &&
-            (string.IsNullOrWhiteSpace(movie.TmdbPosterCachePath) || !File.Exists(movie.TmdbPosterCachePath)))
+        await SqliteWriteGate.WaitAsync(cancellationToken);
+        try
         {
-            var localPath = dataPaths.GetTmdbPosterPath(movie.Id, ".jpg");
-            var saved = await tmdbClient.DownloadPosterAsync(match.PosterPath, localPath, cancellationToken);
-            if (saved is not null)
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+            var toRemove = await db.Movies.Where(m => movieIds.Contains(m.Id)).ToListAsync(cancellationToken);
+            if (toRemove.Count == 0)
+                return;
+
+            foreach (var movie in toRemove)
             {
-                movie.TmdbPosterRemotePath = match.PosterPath;
-                movie.TmdbPosterCachePath = saved;
-                movie.PosterUpdatedAtUtc = DateTime.UtcNow;
-                if (!movie.HasEmbeddedCover)
-                    movie.PosterStatus = PosterStatus.TmdbCached;
+                TryDeleteFile(movie.EmbeddedPosterCachePath);
+                TryDeleteFile(movie.TmdbPosterCachePath);
             }
+
+            db.Movies.RemoveRange(toRemove);
+            await db.SaveChangesAsync(cancellationToken);
+            logger.LogInformation("[Scanner] Deleted {Count} removed movie(s) from database.", toRemove.Count);
+        }
+        finally
+        {
+            SqliteWriteGate.Release();
         }
     }
 
@@ -536,33 +721,41 @@ public class LibraryScannerService(
         if (accessibleRoots.Count == 0)
             return;
 
-        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
-        var discoveredSet = discoveredFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var allMovies = await db.Movies.ToListAsync(cancellationToken);
-
-        var normalizedRoots = accessibleRoots.Select(NormalizeDirPrefix).ToList();
-        var toRemove = new List<Movie>();
-        foreach (var movie in allMovies)
+        await SqliteWriteGate.WaitAsync(cancellationToken);
+        try
         {
-            var belongsToAccessibleRoot = normalizedRoots.Any(root => IsUnderRoot(movie.FilePath, root));
+            await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+            var discoveredSet = discoveredFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var allMovies = await db.Movies.ToListAsync(cancellationToken);
 
-            if (belongsToAccessibleRoot && !discoveredSet.Contains(movie.FilePath) && !File.Exists(movie.FilePath))
+            var normalizedRoots = accessibleRoots.Select(NormalizeDirPrefix).ToList();
+            var toRemove = new List<Movie>();
+            foreach (var movie in allMovies)
             {
-                toRemove.Add(movie);
+                var belongsToAccessibleRoot = normalizedRoots.Any(root => IsUnderRoot(movie.FilePath, root));
+
+                if (belongsToAccessibleRoot && !discoveredSet.Contains(movie.FilePath) && !File.Exists(movie.FilePath))
+                {
+                    toRemove.Add(movie);
+                }
+            }
+
+            if (toRemove.Count > 0)
+            {
+                foreach (var movie in toRemove)
+                {
+                    TryDeleteFile(movie.EmbeddedPosterCachePath);
+                    TryDeleteFile(movie.TmdbPosterCachePath);
+                }
+
+                db.Movies.RemoveRange(toRemove);
+                await db.SaveChangesAsync(cancellationToken);
+                logger.LogInformation("[Scanner] Pruned {Count} removed movie(s) from database.", toRemove.Count);
             }
         }
-
-        if (toRemove.Count > 0)
+        finally
         {
-            foreach (var movie in toRemove)
-            {
-                TryDeleteFile(movie.EmbeddedPosterCachePath);
-                TryDeleteFile(movie.TmdbPosterCachePath);
-            }
-
-            db.Movies.RemoveRange(toRemove);
-            await db.SaveChangesAsync(cancellationToken);
-            logger.LogInformation("[Scanner] Pruned {Count} removed movie(s) from database.", toRemove.Count);
+            SqliteWriteGate.Release();
         }
     }
 

@@ -51,6 +51,48 @@ public class MediaAndMuxerTests
     }
 
     [Fact]
+    public void FfmpegMediaInspector_ParsesFastMkvMergeJsonWithAttachmentId()
+    {
+        var json = """
+        {
+          "container": { "properties": { "duration": 8100000000000 } },
+          "tracks": [
+            {
+              "id": 0, "type": "video", "codec": "MPEG-4p10/AVC/H.264",
+              "properties": { "pixel_dimensions": "1920x1080", "default_duration": 41708333, "default_track": true }
+            },
+            {
+              "id": 1, "type": "audio", "codec": "E-AC-3",
+              "properties": { "language": "fre", "audio_channels": 6, "default_track": true }
+            },
+            {
+              "id": 2, "type": "subtitles", "codec": "SubRip/SRT",
+              "properties": { "language": "ara", "default_track": false, "forced_track": false, "track_name": "Arabic" }
+            }
+          ],
+          "attachments": [
+            { "id": 1, "file_name": "cover.jpg", "content_type": "image/jpeg" }
+          ]
+        }
+        """;
+
+        var result = FfmpegMediaInspector.ParseMkvMergeJson(json);
+
+        Assert.True(result.Success);
+        Assert.Equal(8100.0, result.DurationSeconds);
+        Assert.Single(result.VideoStreams);
+        Assert.Equal("h264", result.VideoStreams[0].Codec);
+        Assert.Equal(1920, result.VideoStreams[0].Width);
+        Assert.Single(result.AudioStreams);
+        Assert.Equal("fr", result.AudioStreams[0].LanguageCode);
+        Assert.Equal("eac3", result.AudioStreams[0].Codec);
+        Assert.Single(result.SubtitleStreams);
+        Assert.Equal("ar", result.SubtitleStreams[0].LanguageCode);
+        Assert.NotNull(result.CoverAttachment);
+        Assert.Equal(1, result.CoverAttachment!.MkvAttachmentId);
+    }
+
+    [Fact]
     public void MkvMergeMuxer_BuildsStreamCopyArgumentsWithCoverAndLanguageTags()
     {
         var request = new MkvMuxRequest(

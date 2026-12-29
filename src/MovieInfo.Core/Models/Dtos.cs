@@ -53,7 +53,8 @@ public record InspectedSubtitleStream(
 public record InspectedAttachmentStream(
     int StreamIndex,
     string FileName,
-    string MimeType);
+    string MimeType,
+    int? MkvAttachmentId = null);
 
 public record SubtitleSearchQuery(
     int MovieId,

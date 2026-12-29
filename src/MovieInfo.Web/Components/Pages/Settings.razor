@@ -144,6 +144,17 @@
                        @bind:event="oninput" />
                 <span class="form-hint">Minimum 10 seconds. Changes take effect immediately after clicking Save All Settings.</span>
             </div>
+
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Parallel Scanner Workers (1–16)</label>
+                <input class="input"
+                       type="number"
+                       min="1"
+                       max="16"
+                       @bind="_settings.ScannerMaxParallelism"
+                       @bind:event="oninput" />
+                <span class="form-hint">How many movies to inspect &amp; fetch metadata for concurrently (4 recommended for SSD/Docker, 2 for spinning HDD/NAS).</span>
+            </div>
         </div>
     </div>
 </section>

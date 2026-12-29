@@ -227,11 +227,13 @@ public class DatabaseAndSettingsTests
             settings.MinimumFileSizeMb = 0;
             settings.AutoScanEnabled = true;
             settings.AutoScanIntervalSeconds = 45;
+            settings.ScannerMaxParallelism = 6;
             await settingsService.SaveAppSettingsAsync(settings);
 
             var reloadedSettings = await settingsService.GetAppSettingsAsync();
             Assert.True(reloadedSettings.AutoScanEnabled);
             Assert.Equal(45, reloadedSettings.AutoScanIntervalSeconds);
+            Assert.Equal(6, reloadedSettings.ScannerMaxParallelism);
 
             await settingsService.AddOrUpdateLibraryPathAsync(new MovieInfo.Core.Models.MediaLibraryPath
             {

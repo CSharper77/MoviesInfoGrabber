@@ -17,6 +17,7 @@ public class DatabaseInitializer(
         // Apply idempotent additive column migrations for existing SQLite databases
         await EnsureColumnExistsAsync(db, "AppSettings", "AutoScanEnabled", "INTEGER NOT NULL DEFAULT 1", cancellationToken);
         await EnsureColumnExistsAsync(db, "AppSettings", "AutoScanIntervalSeconds", "INTEGER NOT NULL DEFAULT 300", cancellationToken);
+        await EnsureColumnExistsAsync(db, "AppSettings", "ScannerMaxParallelism", "INTEGER NOT NULL DEFAULT 4", cancellationToken);
 
         // Enable WAL mode for better concurrent read/write performance with background jobs
         try
@@ -37,6 +38,7 @@ public class DatabaseInitializer(
                 MinimumFileSizeMb = 50,
                 AutoScanEnabled = true,
                 AutoScanIntervalSeconds = 300,
+                ScannerMaxParallelism = 4,
                 TmdbEnabled = false,
                 TmdbReadAccessToken = string.Empty,
                 DefaultSubtitleLanguageCode = "en",
