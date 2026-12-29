@@ -10,16 +10,26 @@
     </a>
 
     <nav class="nav-links">
-        <NavLink class="nav-link" href="/" Match="NavLinkMatch.All">Movies Dashboard</NavLink>
-        <NavLink class="nav-link" href="/transcode">Re-Encode</NavLink>
+        <NavLink class="nav-link" href="/" Match="NavLinkMatch.All">
+            <Icon Name="film" Size="16" />
+            <span>Movies Dashboard</span>
+        </NavLink>
+        <NavLink class="nav-link" href="/transcode">
+            <Icon Name="sliders" Size="16" />
+            <span>Re-Encode</span>
+        </NavLink>
         <NavLink class="nav-link" href="/jobs">
-            Jobs
+            <Icon Name="activity" Size="16" />
+            <span>Jobs</span>
             @if (_activeOrQueuedCount > 0)
             {
-                <span class="tag tag-info" style="margin-left:0.35rem; padding:0.05rem 0.4rem;">@_activeOrQueuedCount</span>
+                <span class="tag tag-info" style="margin-left:0.2rem; padding:0.05rem 0.4rem;">@_activeOrQueuedCount</span>
             }
         </NavLink>
-        <NavLink class="nav-link" href="/settings">Settings</NavLink>
+        <NavLink class="nav-link" href="/settings">
+            <Icon Name="settings" Size="16" />
+            <span>Settings</span>
+        </NavLink>
     </nav>
 </header>
 
@@ -41,10 +51,16 @@
             <span style="font-size: 0.8rem; color: var(--text-secondary); min-width: 36px; text-align: right;">
                 @_latestJob.ProgressPercent%
             </span>
-            <a href="/jobs" class="btn btn-secondary btn-sm">Queue</a>
-            @if (_latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+            <a href="/jobs" class="btn btn-secondary btn-sm" data-tooltip="Open the Jobs Queue to view all running, queued, and recent tasks">
+                <Icon Name="layers" Size="13" />
+                <span>Queue</span>
+            </a>
+            @if (_latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
             {
-                <button type="button" class="btn btn-secondary btn-sm" @onclick="() => _showBanner = false">Dismiss</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Hide this job status banner" @onclick="() => _showBanner = false">
+                    <Icon Name="x" Size="13" />
+                    <span>Dismiss</span>
+                </button>
             }
         </div>
     </div>
@@ -92,7 +108,7 @@
         RefreshCounts();
         // Keep displaying the actively running job in the banner if a new job was simply queued behind it
         if (update.Status != BackgroundJobStatus.Queued || _latestJob is null ||
-            _latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+            _latestJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
         {
             _latestJob = update;
         }

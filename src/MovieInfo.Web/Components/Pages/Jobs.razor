@@ -7,12 +7,17 @@
 
 <div class="page-header">
     <div>
-        <h1>Background Jobs &amp; Queue</h1>
+        <h1><Icon Name="activity" Size="24" /> Background Jobs &amp; Queue</h1>
         <p class="subtitle-muted">Live view of running, queued, and recently completed scans, subtitle fetches, syncs, and MKV builds.</p>
     </div>
     <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
-        <button type="button" class="btn btn-secondary" @onclick="ClearCompleted" disabled="@(_completedJobs.Count == 0)">
-            Clear Completed History
+        <button type="button"
+                class="btn btn-secondary"
+                data-tooltip="Remove finished, failed, and cancelled jobs from the recent history list"
+                @onclick="ClearCompleted"
+                disabled="@(_completedJobs.Count == 0)">
+            <Icon Name="trash" Size="15" />
+            <span>Clear Completed History</span>
         </button>
     </div>
 </div>
@@ -20,19 +25,19 @@
 <!-- Summary Strip -->
 <div class="summary-strip">
     <div class="stat-card">
-        <span class="stat-label">Running</span>
+        <span class="stat-label"><Icon Name="play-circle" Size="13" /> Running</span>
         <span class="stat-value accent">@_runningJobs.Count</span>
     </div>
     <div class="stat-card">
-        <span class="stat-label">Queued</span>
+        <span class="stat-label"><Icon Name="clock" Size="13" /> Queued</span>
         <span class="stat-value @(_queuedJobs.Count > 0 ? "warning" : "accent")">@_queuedJobs.Count</span>
     </div>
     <div class="stat-card">
-        <span class="stat-label">Completed</span>
+        <span class="stat-label"><Icon Name="check-circle" Size="13" /> Completed</span>
         <span class="stat-value success">@_completedJobs.Count(j => j.Status == BackgroundJobStatus.Completed)</span>
     </div>
     <div class="stat-card">
-        <span class="stat-label">Failed</span>
+        <span class="stat-label"><Icon Name="alert-circle" Size="13" /> Failed</span>
         <span class="stat-value @(_completedJobs.Any(j => j.Status == BackgroundJobStatus.Failed) ? "danger" : "success")">
             @_completedJobs.Count(j => j.Status == BackgroundJobStatus.Failed)
         </span>
@@ -42,7 +47,7 @@
 <!-- Active & Queued Jobs -->
 <section class="panel">
     <div class="panel-header">
-        <h2>Active &amp; Queued (@(_runningJobs.Count + _queuedJobs.Count))</h2>
+        <h2><Icon Name="layers" Size="18" /> Active &amp; Queued (@(_runningJobs.Count + _queuedJobs.Count))</h2>
     </div>
 
     @if (_runningJobs.Count == 0 && _queuedJobs.Count == 0)
@@ -61,22 +66,35 @@
                         <th>Task</th>
                         <th>Progress</th>
                         <th>Elapsed</th>
-                        <th>Updated</th>
+                        <th>Started</th>
                         <th style="text-align:right;">Action</th>
                     </tr>
                 </thead>
                 <tbody>
                     @foreach (var job in _runningJobs)
                     {
-                        <tr style="background: rgba(59, 130, 246, 0.08);">
-                            <td><span class="tag tag-info">Active</span></td>
+                        var canExpand = job.TranscodeRequest is not null;
+                        var isExpanded = canExpand && _expandedJobIds.Contains(job.JobId);
+                        <tr class="@(canExpand ? "job-row-expandable" : "") @(isExpanded ? "job-row-expanded" : "")"
+                            style="background: rgba(59, 130, 246, 0.08);"
+                            data-tooltip="@(canExpand ? (isExpanded ? "Click to collapse encoding settings" : "Click to inspect encoding settings") : null)"
+                            @onclick="() => { if (canExpand) ToggleExpand(job.JobId); }">
+                            <td>
+                                <span style="display:inline-flex; align-items:center; gap:0.35rem;">
+                                    @if (canExpand)
+                                    {
+                                        <Icon Name="@(isExpanded ? "chevron-down" : "chevron-right")" Size="14" CssClass="job-expand-chevron" />
+                                    }
+                                    <span class="tag tag-info">Active</span>
+                                </span>
+                            </td>
                             <td><span class="tag tag-info">Running</span></td>
                             <td><span class="tag tag-neutral">@FormatJobType(job.JobType)</span></td>
                             <td>
                                 <div style="font-weight:600;">
                                     @if (job.MovieId is > 0)
                                     {
-                                        <a href="/movies/@job.MovieId" style="text-decoration:underline;">@job.Title</a>
+                                        <a href="/movies/@job.MovieId" style="text-decoration:underline;" @onclick:stopPropagation="true">@job.Title</a>
                                     }
                                     else
                                     {
@@ -96,27 +114,54 @@
                             <td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.82rem; color:var(--text-primary);">
                                 @FormatElapsed(job)
                             </td>
-                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
-                                @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
+                            <td style="white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.8rem; color:var(--text-secondary);">
+                                @FormatStartTime(job)
                             </td>
                             <td style="text-align:right;">
-                                <button type="button" class="btn btn-danger btn-sm" @onclick="() => CancelJob(job.JobId)">Cancel</button>
+                                <button type="button"
+                                        class="btn btn-danger btn-sm"
+                                        data-tooltip="Stop this currently running background job"
+                                        @onclick:stopPropagation="true"
+                                        @onclick="() => CancelJob(job.JobId)">
+                                    <Icon Name="stop" Size="13" />
+                                    <span>Cancel</span>
+                                </button>
                             </td>
                         </tr>
+                        @if (isExpanded && job.TranscodeRequest is not null)
+                        {
+                            <tr class="job-detail-row">
+                                <td colspan="8">
+                                    @RenderTranscodeDetails(job.TranscodeRequest)
+                                </td>
+                            </tr>
+                        }
                     }
 
                     @for (var i = 0; i < _queuedJobs.Count; i++)
                     {
                         var job = _queuedJobs[i];
-                        <tr>
-                            <td><span class="tag tag-warn">#@(i + 1)</span></td>
+                        var canExpand = job.TranscodeRequest is not null;
+                        var isExpanded = canExpand && _expandedJobIds.Contains(job.JobId);
+                        <tr class="@(canExpand ? "job-row-expandable" : "") @(isExpanded ? "job-row-expanded" : "")"
+                            data-tooltip="@(canExpand ? (isExpanded ? "Click to collapse encoding settings" : "Click to inspect encoding settings") : null)"
+                            @onclick="() => { if (canExpand) ToggleExpand(job.JobId); }">
+                            <td>
+                                <span style="display:inline-flex; align-items:center; gap:0.35rem;">
+                                    @if (canExpand)
+                                    {
+                                        <Icon Name="@(isExpanded ? "chevron-down" : "chevron-right")" Size="14" CssClass="job-expand-chevron" />
+                                    }
+                                    <span class="tag tag-warn">#@(i + 1)</span>
+                                </span>
+                            </td>
                             <td><span class="tag tag-warn">Queued</span></td>
                             <td><span class="tag tag-neutral">@FormatJobType(job.JobType)</span></td>
                             <td>
                                 <div style="font-weight:600;">
                                     @if (job.MovieId is > 0)
                                     {
-                                        <a href="/movies/@job.MovieId" style="text-decoration:underline;">@job.Title</a>
+                                        <a href="/movies/@job.MovieId" style="text-decoration:underline;" @onclick:stopPropagation="true">@job.Title</a>
                                     }
                                     else
                                     {
@@ -127,13 +172,29 @@
                             </td>
                             <td style="color:var(--text-muted); font-size:0.8rem;">Waiting...</td>
                             <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">&mdash;</td>
-                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;">
-                                @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
+                            <td style="white-space:nowrap; color:var(--text-muted); font-size:0.8rem;"
+                                data-tooltip="@($"Queued at {job.TimestampUtc.ToLocalTime():HH:mm:ss} — waiting to start")">
+                                &mdash;
                             </td>
                             <td style="text-align:right;">
-                                <button type="button" class="btn btn-danger btn-sm" @onclick="() => CancelJob(job.JobId)">Cancel</button>
+                                <button type="button"
+                                        class="btn btn-danger btn-sm"
+                                        data-tooltip="Remove this job from the queue before it starts"
+                                        @onclick:stopPropagation="true"
+                                        @onclick="() => CancelJob(job.JobId)">
+                                    <Icon Name="x" Size="13" />
+                                    <span>Cancel</span>
+                                </button>
                             </td>
                         </tr>
+                        @if (isExpanded && job.TranscodeRequest is not null)
+                        {
+                            <tr class="job-detail-row">
+                                <td colspan="8">
+                                    @RenderTranscodeDetails(job.TranscodeRequest)
+                                </td>
+                            </tr>
+                        }
                     }
                 </tbody>
             </table>
@@ -144,7 +205,7 @@
 <!-- Completed / Failed History -->
 <section class="panel">
     <div class="panel-header">
-        <h2>Recent History (@_completedJobs.Count)</h2>
+        <h2><Icon Name="clock" Size="18" /> Recent History (@_completedJobs.Count)</h2>
     </div>
 
     @if (_completedJobs.Count == 0)
@@ -168,17 +229,27 @@
                 <tbody>
                     @foreach (var job in _completedJobs)
                     {
-                        <tr>
+                        var canExpand = job.TranscodeRequest is not null;
+                        var isExpanded = canExpand && _expandedJobIds.Contains(job.JobId);
+                        <tr class="@(canExpand ? "job-row-expandable" : "") @(isExpanded ? "job-row-expanded" : "")"
+                            data-tooltip="@(canExpand ? (isExpanded ? "Click to collapse encoding settings" : "Click to inspect encoding settings") : null)"
+                            @onclick="() => { if (canExpand) ToggleExpand(job.JobId); }">
                             <td>
-                                <span class="tag @(job.Status == BackgroundJobStatus.Completed ? "tag-ok" : "tag-missing")">
-                                    @job.Status
+                                <span style="display:inline-flex; align-items:center; gap:0.35rem;">
+                                    @if (canExpand)
+                                    {
+                                        <Icon Name="@(isExpanded ? "chevron-down" : "chevron-right")" Size="14" CssClass="job-expand-chevron" />
+                                    }
+                                    <span class="tag @(job.Status == BackgroundJobStatus.Completed ? "tag-ok" : "tag-missing")">
+                                        @job.Status
+                                    </span>
                                 </span>
                             </td>
                             <td><span class="tag tag-neutral">@FormatJobType(job.JobType)</span></td>
                             <td>
                                 @if (job.MovieId is > 0)
                                 {
-                                    <a href="/movies/@job.MovieId" style="font-weight:600; text-decoration:underline;">@job.Title</a>
+                                    <a href="/movies/@job.MovieId" style="font-weight:600; text-decoration:underline;" @onclick:stopPropagation="true">@job.Title</a>
                                 }
                                 else
                                 {
@@ -193,6 +264,14 @@
                                 @job.TimestampUtc.ToLocalTime().ToString("HH:mm:ss")
                             </td>
                         </tr>
+                        @if (isExpanded && job.TranscodeRequest is not null)
+                        {
+                            <tr class="job-detail-row">
+                                <td colspan="6">
+                                    @RenderTranscodeDetails(job.TranscodeRequest)
+                                </td>
+                            </tr>
+                        }
                     }
                 </tbody>
             </table>
@@ -204,8 +283,154 @@
     private List<JobProgressUpdate> _runningJobs = [];
     private List<JobProgressUpdate> _queuedJobs = [];
     private List<JobProgressUpdate> _completedJobs = [];
+    private readonly HashSet<Guid> _expandedJobIds = [];
     private System.Threading.Timer? _elapsedTicker;
     private bool _disposed;
+
+    private RenderFragment RenderTranscodeDetails(VideoTranscodeRequest req) => @<div class="job-detail-panel">
+        <div class="panel-header" style="margin-bottom:0.85rem;">
+            <h2><Icon Name="sliders" Size="18" /> Target Resolution, Codec &amp; Quality</h2>
+            <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                @if (!string.IsNullOrWhiteSpace(req.SourceVideoCodec))
+                {
+                    <span class="tag tag-neutral">Source: @FormatHelper.FormatVideoCodec(req.SourceVideoCodec)</span>
+                }
+                @if (req.OriginalFileSizeBytes > 0)
+                {
+                    <span class="tag tag-info">Original: @FormatHelper.FormatFileSize(req.OriginalFileSizeBytes)</span>
+                }
+            </div>
+        </div>
+
+        <div class="settings-grid">
+            <div class="form-field">
+                <label>Target Resolution (never upscales)</label>
+                <div class="input job-readonly-value">@FormatResolution(req.TargetResolution)</div>
+            </div>
+
+            <div class="form-field">
+                <label>Video Codec</label>
+                <div class="input job-readonly-value">@FormatCodec(req.VideoCodec)</div>
+            </div>
+
+            <div class="form-field">
+                <label>Encoding Speed Preset</label>
+                <div class="input job-readonly-value">@FormatPreset(req.Preset)</div>
+            </div>
+
+            <div class="form-field">
+                <label>Audio Tracks</label>
+                <div class="input job-readonly-value">@FormatAudioMode(req.AudioMode)</div>
+            </div>
+        </div>
+
+        <div class="settings-grid" style="margin-top:0.4rem;">
+            <div class="form-field">
+                <label>Rate Control Mode</label>
+                <div class="input job-readonly-value">@FormatRateControl(req.RateControlMode)</div>
+            </div>
+
+            @if (req.RateControlMode == TranscodeRateControlMode.ConstantQuality)
+            {
+                <div class="form-field">
+                    <label>Quality (CRF / CQ: <strong>@req.QualityValue</strong> — lower = higher quality &amp; larger file)</label>
+                    <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                        <input type="range" min="16" max="34" step="1" class="job-readonly-range" value="@req.QualityValue" disabled />
+                        <span class="btn @(req.QualityValue == 19 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">High (19)</span>
+                        <span class="btn @(req.QualityValue == 23 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">Balanced (23)</span>
+                        <span class="btn @(req.QualityValue == 27 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">Compact (27)</span>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <div class="form-field">
+                    <label>Target Video Bitrate (kbps)</label>
+                    <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                        <div class="input job-readonly-value" style="width:120px;">@req.TargetBitrateKbps.ToString("N0")</div>
+                        <span class="btn @(req.TargetBitrateKbps == 2000 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">2,000k</span>
+                        <span class="btn @(req.TargetBitrateKbps == 4000 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">4,000k</span>
+                        <span class="btn @(req.TargetBitrateKbps == 6000 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">6,000k</span>
+                        <span class="btn @(req.TargetBitrateKbps == 8000 ? "btn-primary" : "btn-secondary") btn-sm job-readonly-pill">8,000k</span>
+                    </div>
+                </div>
+            }
+        </div>
+
+        <div class="settings-grid" style="margin-top:0.5rem; padding-top:0.85rem; border-top:1px solid var(--border-subtle);">
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Output File Behavior</label>
+                <div class="input job-readonly-value">
+                    @(req.ReplaceOriginal
+                        ? "Safe Replace Original (verify .mkv.tmp first, then swap)"
+                        : "Save as New File Alongside Original (keep both files)")
+                </div>
+            </div>
+
+            <div class="form-field" style="margin-bottom:0; justify-content:center; gap:0.45rem;">
+                @if (req.ReplaceOriginal)
+                {
+                    <label class="checkbox-row job-readonly-checkbox">
+                        <input type="checkbox" checked="@req.KeepOriginalBackup" disabled />
+                        <span>Keep original file as <code>.bak</code> after verified replacement</span>
+                    </label>
+                }
+                <div class="form-hint">
+                    All audio tracks, embedded subtitles, chapters, language tags, and poster cover are always preserved automatically.
+                </div>
+            </div>
+        </div>
+    </div>;
+
+    private void ToggleExpand(Guid jobId)
+    {
+        if (!_expandedJobIds.Add(jobId))
+        {
+            _expandedJobIds.Remove(jobId);
+        }
+    }
+
+    private static string FormatResolution(TranscodeResolution res) => res switch
+    {
+        TranscodeResolution.Original => "Keep Original",
+        TranscodeResolution.P1080 => "1080p (Full HD — max 1920px wide)",
+        TranscodeResolution.P720 => "720p (HD — max 1280px wide)",
+        TranscodeResolution.P480 => "480p (SD — max 854px wide)",
+        _ => res.ToString()
+    };
+
+    private static string FormatCodec(TranscodeVideoCodec codec) => codec switch
+    {
+        TranscodeVideoCodec.H264Nvenc => "H.264 (NVIDIA NVENC — GPU)",
+        TranscodeVideoCodec.HevcNvenc => "H.265 / HEVC (NVIDIA NVENC — GPU)",
+        TranscodeVideoCodec.H264Cpu => "H.264 (CPU — libx264)",
+        TranscodeVideoCodec.HevcCpu => "H.265 / HEVC (CPU — libx265)",
+        TranscodeVideoCodec.Av1Cpu => "AV1 (CPU — libsvtav1)",
+        _ => codec.ToString()
+    };
+
+    private static string FormatPreset(string preset) => preset?.ToLowerInvariant() switch
+    {
+        "fast" => "Fast (Faster encode, slightly larger file)",
+        "medium" => "Balanced (Recommended)",
+        "slow" => "Slow (Better compression, takes longer)",
+        _ => string.IsNullOrWhiteSpace(preset) ? "Balanced (Recommended)" : preset
+    };
+
+    private static string FormatAudioMode(TranscodeAudioMode mode) => mode switch
+    {
+        TranscodeAudioMode.CopyOriginal => "Copy All Original Audio Tracks (Lossless)",
+        TranscodeAudioMode.AacStereo192 => "Re-encode to AAC Stereo (192 kbps)",
+        TranscodeAudioMode.Eac3Surround384 => "Re-encode to EAC3 5.1 (384 kbps)",
+        _ => mode.ToString()
+    };
+
+    private static string FormatRateControl(TranscodeRateControlMode mode) => mode switch
+    {
+        TranscodeRateControlMode.ConstantQuality => "Constant Quality (CRF / CQ — best quality per byte)",
+        TranscodeRateControlMode.TargetBitrate => "Target Bitrate (kbps — exact predictable file size)",
+        _ => mode.ToString()
+    };
 
     protected override void OnInitialized()
     {
@@ -258,6 +483,11 @@
         BackgroundJobType.VideoTranscode => "Re-Encode",
         _ => type.ToString()
     };
+
+    private static string FormatStartTime(JobProgressUpdate job) =>
+        job.StartedAtUtc is not null
+            ? job.StartedAtUtc.Value.ToLocalTime().ToString("HH:mm:ss")
+            : "—";
 
     private static string FormatElapsed(JobProgressUpdate job)
     {

@@ -20,14 +20,15 @@ public class BackgroundJobWorker(
 
         await foreach (var job in jobQueue.DequeueAllAsync(stoppingToken))
         {
+            using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            jobQueue.RegisterRunningJobCts(job.JobId, jobCts);
+
             if (jobQueue.IsJobCancelled(job.JobId))
             {
+                jobQueue.UnregisterRunningJobCts(job.JobId);
                 logger.LogInformation("[JobWorker] Skipping already-cancelled job {JobId}: '{Title}'", job.JobId, job.Title);
                 continue;
             }
-
-            using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            jobQueue.RegisterRunningJobCts(job.JobId, jobCts);
 
             try
             {
@@ -100,8 +101,8 @@ public class BackgroundJobWorker(
             case BackgroundJobType.SubtitleFetch when job.MovieId is > 0:
             {
                 var workflow = scope.ServiceProvider.GetRequiredService<ISubtitleWorkflowService>();
-                var progress = new Progress<(int Percent, string Message)>(p =>
-                    _ = ReportAsync(job, BackgroundJobStatus.Running, p.Percent, p.Message, ct));
+                var progress = new InlineProgress<(int Percent, string Message)>(p =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, p.Percent, p.Message));
                 var count = await workflow.FetchMissingSubtitlesAsync(job.MovieId.Value, progress, ct);
                 await ReportAsync(job, BackgroundJobStatus.Completed, 100, $"Fetched {count} missing subtitle track(s).", ct);
                 break;
@@ -110,8 +111,8 @@ public class BackgroundJobWorker(
             case BackgroundJobType.SubtitleSync when job.MovieId is > 0 && job.SubtitleTrackId is > 0:
             {
                 var syncer = scope.ServiceProvider.GetRequiredService<ISubtitleSyncCoordinator>();
-                var progress = new Progress<string>(msg =>
-                    _ = ReportAsync(job, BackgroundJobStatus.Running, 50, msg, ct));
+                var progress = new InlineProgress<string>(msg =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, 50, msg));
                 var result = await syncer.SyncSubtitleTrackAsync(
                     job.MovieId.Value,
                     job.SubtitleTrackId.Value,
@@ -234,9 +235,14 @@ public class BackgroundJobWorker(
             Math.Clamp(percent, 0, 100),
             DateTime.UtcNow);
 
-        jobQueue.UpdateState(update);
+        if (!jobQueue.UpdateState(update))
+            return;
+
         _ = Task.Run(async () =>
         {
+            if (jobQueue.IsJobTerminal(job.JobId))
+                return;
+
             try
             {
                 await notifier.NotifyAsync(update, CancellationToken.None);
@@ -265,12 +271,14 @@ public class BackgroundJobWorker(
             Math.Clamp(percent, 0, 100),
             DateTime.UtcNow);
 
+        if (!jobQueue.UpdateState(update))
+            return;
+
         if (status == BackgroundJobStatus.Failed)
             logger.LogWarning("[Job:{JobType}] {Percent}% FAILED - {Message}", job.JobType, update.ProgressPercent, message);
         else
             logger.LogInformation("[Job:{JobType}] {Percent}% ({Status}) - {Message}", job.JobType, update.ProgressPercent, status, message);
 
-        jobQueue.UpdateState(update);
         await notifier.NotifyAsync(update, ct);
     }
 

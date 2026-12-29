@@ -10,11 +10,14 @@
 
 <div class="page-header">
     <div>
-        <h1>Re-Encode Studio (MKV)</h1>
+        <h1><Icon Name="sliders" Size="24" /> Re-Encode Studio (MKV)</h1>
         <p class="subtitle-muted">Change video resolution or codec while keeping all audio tracks, subtitles, chapters, language tags, and embedded poster intact.</p>
     </div>
     <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
-        <a class="btn btn-secondary" href="/jobs">View Jobs Queue</a>
+        <a class="btn btn-secondary" href="/jobs" data-tooltip="Monitor running and queued background jobs">
+            <Icon Name="activity" Size="15" />
+            <span>View Jobs Queue</span>
+        </a>
     </div>
 </div>
 
@@ -32,9 +35,14 @@
 <!-- Hardware / Encoder Availability -->
 <section class="panel">
     <div class="panel-header">
-        <h2>Available Video Encoders</h2>
-        <button type="button" class="btn btn-secondary btn-sm" disabled="@_probingCodecs" @onclick="() => ProbeCodecsAsync(forceRefresh: true)">
-            @(_probingCodecs ? "Probing..." : "Re-probe Hardware")
+        <h2><Icon Name="cpu" Size="18" /> Available Video Encoders</h2>
+        <button type="button"
+                class="btn btn-secondary btn-sm"
+                disabled="@_probingCodecs"
+                data-tooltip="Re-detect available GPU (NVENC/VAAPI) and CPU video encoders"
+                @onclick="() => ProbeCodecsAsync(forceRefresh: true)">
+            <Icon Name="refresh" Size="14" CssClass="@(_probingCodecs ? "icon-spin" : null)" />
+            <span>@(_probingCodecs ? "Probing..." : "Re-probe Hardware")</span>
         </button>
     </div>
 
@@ -51,7 +59,7 @@
 <!-- 1. Select Movie -->
 <section class="panel">
     <div class="panel-header">
-        <h2>1. Select Movie</h2>
+        <h2><Icon Name="file-video" Size="18" /> 1. Select Movie</h2>
         <input class="input input-search"
                type="search"
                placeholder="Filter movies by title or year..."
@@ -123,7 +131,7 @@
     <!-- 2. Output Encoding Options -->
     <section class="panel">
         <div class="panel-header">
-            <h2>2. Target Resolution, Codec &amp; Quality</h2>
+            <h2><Icon Name="sliders" Size="18" /> 2. Target Resolution, Codec &amp; Quality</h2>
         </div>
 
         <div class="settings-grid">
@@ -184,9 +192,9 @@
                     <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                         <input type="range" min="16" max="34" step="1" style="flex:1; min-width:140px; accent-color:var(--accent);"
                                value="@_qualityValue" @oninput="OnQualityInput" />
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetQuality(19)">High (19)</button>
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetQuality(23)">Balanced (23)</button>
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetQuality(27)">Compact (27)</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="High visual quality with a larger file size (CRF/CQ 19)" @onclick="() => SetQuality(19)">High (19)</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Recommended balance of quality and file size (CRF/CQ 23)" @onclick="() => SetQuality(23)">Balanced (23)</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Smaller file size with stronger compression (CRF/CQ 27)" @onclick="() => SetQuality(27)">Compact (27)</button>
                     </div>
                 </div>
             }
@@ -197,10 +205,10 @@
                     <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                         <input class="input" type="number" min="400" max="40000" step="100" style="width:120px;"
                                value="@_targetBitrateKbps" @oninput="OnBitrateInput" />
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(2000)">2,000k</button>
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(4000)">4,000k</button>
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(6000)">6,000k</button>
-                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => SetBitrate(8000)">8,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Set target video bitrate to 2,000 kbps" @onclick="() => SetBitrate(2000)">2,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Set target video bitrate to 4,000 kbps" @onclick="() => SetBitrate(4000)">4,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Set target video bitrate to 6,000 kbps" @onclick="() => SetBitrate(6000)">6,000k</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Set target video bitrate to 8,000 kbps" @onclick="() => SetBitrate(8000)">8,000k</button>
                     </div>
                 </div>
             }
@@ -233,13 +241,23 @@
     <!-- 3. Pre-Encode Size & Duration Estimate + Start -->
     <section class="panel">
         <div class="panel-header">
-            <h2>3. Estimated Size &amp; Encode Time</h2>
+            <h2><Icon Name="gauge" Size="18" /> 3. Estimated Size &amp; Encode Time</h2>
             <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
-                <button type="button" class="btn btn-secondary" disabled="@_estimating" @onclick="RunSampleEstimateAsync">
-                    @(_estimating ? "Benchmarking Sample..." : "Quick Sample Estimate (~6s)")
+                <button type="button"
+                        class="btn btn-secondary"
+                        disabled="@_estimating"
+                        data-tooltip="Encode 3 short sample clips to benchmark your hardware speed and project final size and duration"
+                        @onclick="RunSampleEstimateAsync">
+                    <Icon Name="zap" Size="15" />
+                    <span>@(_estimating ? "Benchmarking Sample..." : "Quick Sample Estimate (~6s)")</span>
                 </button>
-                <button type="button" class="btn btn-success" disabled="@_estimating" @onclick="QueueTranscodeJobAsync">
-                    &#9881; Start Re-Encode (Queue Job)
+                <button type="button"
+                        class="btn btn-success"
+                        disabled="@_estimating"
+                        data-tooltip="Queue this video re-encode job in the background while preserving audio, subtitles, chapters, and poster"
+                        @onclick="QueueTranscodeJobAsync">
+                    <Icon Name="play" Size="15" />
+                    <span>Start Re-Encode (Queue Job)</span>
                 </button>
             </div>
         </div>
@@ -323,7 +341,7 @@
     private bool _probingCodecs;
 
     // Encoding parameters
-    private TranscodeResolution _targetResolution = TranscodeResolution.P1080;
+    private TranscodeResolution _targetResolution = TranscodeResolution.Original;
     private TranscodeVideoCodec _videoCodec = TranscodeVideoCodec.H264Nvenc;
     private TranscodeRateControlMode _rateControlMode = TranscodeRateControlMode.ConstantQuality;
     private int _qualityValue = 23;

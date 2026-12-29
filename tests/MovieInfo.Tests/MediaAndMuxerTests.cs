@@ -400,6 +400,105 @@ public class MediaAndMuxerTests
         queue.UnregisterRunningJobCts(runningId);
     }
 
+    [Fact]
+    public async Task BackgroundJobQueue_UpdateState_IgnoresLateRunningUpdateAfterCompletion()
+    {
+        var queue = new BackgroundJobQueue(new NoOpJobProgressNotifier(), Microsoft.Extensions.Logging.Abstractions.NullLogger<BackgroundJobQueue>.Instance);
+        var jobId = await queue.EnqueueAsync(new MovieInfo.Core.Interfaces.BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.SubtitleFetch,
+            "Fetching Subtitles — The Woman",
+            MovieId: 7));
+
+        var startedUtc = DateTime.UtcNow.AddSeconds(-10);
+        var completedUtc = DateTime.UtcNow.AddSeconds(-1);
+
+        Assert.True(queue.UpdateState(new JobProgressUpdate(
+            jobId, BackgroundJobType.SubtitleFetch, BackgroundJobStatus.Running, 7,
+            "Fetching Subtitles — The Woman", "Starting...", 2, startedUtc)));
+
+        Assert.True(queue.UpdateState(new JobProgressUpdate(
+            jobId, BackgroundJobType.SubtitleFetch, BackgroundJobStatus.Completed, 7,
+            "Fetching Subtitles — The Woman", "Fetched 2 missing subtitle track(s).", 100, completedUtc)));
+
+        // Simulate a late ThreadPool progress callback arriving after completion
+        Assert.False(queue.UpdateState(new JobProgressUpdate(
+            jobId, BackgroundJobType.SubtitleFetch, BackgroundJobStatus.Running, 7,
+            "Fetching Subtitles — The Woman", "Downloaded 2 of 2 missing subtitle track(s).", 100, DateTime.UtcNow)));
+
+        var finalJob = queue.GetRecentJobs().Single(j => j.JobId == jobId);
+        Assert.Equal(BackgroundJobStatus.Completed, finalJob.Status);
+        Assert.Equal("Fetched 2 missing subtitle track(s).", finalJob.Message);
+        Assert.Equal(completedUtc, finalJob.CompletedAtUtc);
+        Assert.True(queue.IsJobTerminal(jobId));
+    }
+
+    [Fact]
+    public async Task BackgroundJobQueue_TryCancelJob_CancelsOrphanedRunningJobWithoutActiveCts()
+    {
+        var queue = new BackgroundJobQueue(new NoOpJobProgressNotifier(), Microsoft.Extensions.Logging.Abstractions.NullLogger<BackgroundJobQueue>.Instance);
+        var jobId = await queue.EnqueueAsync(new MovieInfo.Core.Interfaces.BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.SubtitleFetch,
+            "Orphaned Running Job",
+            MovieId: 8));
+
+        Assert.True(queue.UpdateState(new JobProgressUpdate(
+            jobId, BackgroundJobType.SubtitleFetch, BackgroundJobStatus.Running, 8,
+            "Orphaned Running Job", "Still running...", 100, DateTime.UtcNow)));
+
+        Assert.True(queue.TryCancelJob(jobId));
+
+        var cancelled = queue.GetRecentJobs().Single(j => j.JobId == jobId);
+        Assert.Equal(BackgroundJobStatus.Cancelled, cancelled.Status);
+        Assert.NotNull(cancelled.CompletedAtUtc);
+    }
+
+    [Fact]
+    public async Task BackgroundJobQueue_PreservesTranscodeRequestAcrossProgressUpdates()
+    {
+        var queue = new BackgroundJobQueue(new NoOpJobProgressNotifier(), Microsoft.Extensions.Logging.Abstractions.NullLogger<BackgroundJobQueue>.Instance);
+        var transcodeReq = new VideoTranscodeRequest(
+            MovieId: 12,
+            SourceMediaPath: "C:\\Movies\\Example.mkv",
+            DurationSeconds: 5400,
+            OriginalFileSizeBytes: 8_000_000_000,
+            SourceVideoCodec: "hevc",
+            CoverImagePath: null,
+            HasEmbeddedCover: true,
+            TargetResolution: TranscodeResolution.P1080,
+            VideoCodec: TranscodeVideoCodec.H264Nvenc,
+            RateControlMode: TranscodeRateControlMode.ConstantQuality,
+            QualityValue: 23,
+            TargetBitrateKbps: 4000,
+            Preset: "medium",
+            AudioMode: TranscodeAudioMode.CopyOriginal,
+            EmbedPosterIfAvailable: true,
+            ReplaceOriginal: true,
+            KeepOriginalBackup: false);
+
+        var jobId = await queue.EnqueueAsync(new MovieInfo.Core.Interfaces.BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.VideoTranscode,
+            "Re-Encode Example (1080p · H264Nvenc)",
+            MovieId: 12,
+            TranscodeRequest: transcodeReq));
+
+        Assert.Same(transcodeReq, queue.GetRecentJobs().Single(j => j.JobId == jobId).TranscodeRequest);
+
+        Assert.True(queue.UpdateState(new JobProgressUpdate(
+            jobId, BackgroundJobType.VideoTranscode, BackgroundJobStatus.Running, 12,
+            "Re-Encode Example (1080p · H264Nvenc)", "Encoding 50%...", 50, DateTime.UtcNow)));
+
+        Assert.Same(transcodeReq, queue.GetRecentJobs().Single(j => j.JobId == jobId).TranscodeRequest);
+
+        Assert.True(queue.UpdateState(new JobProgressUpdate(
+            jobId, BackgroundJobType.VideoTranscode, BackgroundJobStatus.Completed, 12,
+            "Re-Encode Example (1080p · H264Nvenc)", "Done", 100, DateTime.UtcNow)));
+
+        Assert.Same(transcodeReq, queue.GetRecentJobs().Single(j => j.JobId == jobId).TranscodeRequest);
+    }
+
     private sealed class NoOpJobProgressNotifier : MovieInfo.Core.Interfaces.IJobProgressNotifier
     {
         public event Action<JobProgressUpdate>? OnProgress

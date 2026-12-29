@@ -140,7 +140,8 @@ public record JobProgressUpdate(
     int ProgressPercent,
     DateTime TimestampUtc,
     DateTime? StartedAtUtc = null,
-    DateTime? CompletedAtUtc = null);
+    DateTime? CompletedAtUtc = null,
+    VideoTranscodeRequest? TranscodeRequest = null);
 
 public record DashboardSummary(
     int TotalMovies,

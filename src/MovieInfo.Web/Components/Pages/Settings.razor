@@ -8,11 +8,15 @@
 
 <div class="page-header">
     <div>
-        <h1>Settings</h1>
+        <h1><Icon Name="settings" Size="24" /> Settings</h1>
         <p class="subtitle-muted">All settings are persisted directly in SQLite — changes take effect immediately without restarting.</p>
     </div>
-    <button class="btn btn-primary" disabled="@_saving" @onclick="SaveAllSettingsAsync">
-        @(_saving ? "Saving..." : "Save All Settings")
+    <button class="btn btn-primary"
+            disabled="@_saving"
+            data-tooltip="Save all settings, provider priorities, and required languages immediately"
+            @onclick="SaveAllSettingsAsync">
+        <Icon Name="save" Size="15" />
+        <span>@(_saving ? "Saving..." : "Save All Settings")</span>
     </button>
 </div>
 
@@ -26,7 +30,7 @@
 <!-- 1. Media Library Paths -->
 <section class="panel">
     <div class="panel-header">
-        <h2>1. Media Library Paths &amp; Scan Rules</h2>
+        <h2><Icon Name="folder" Size="18" /> 1. Media Library Paths &amp; Scan Rules</h2>
     </div>
 
     @if (_libraryPaths.Count > 0)
@@ -56,8 +60,21 @@
                                    @onchange="async e => { lib.Enabled = (bool)(e.Value ?? true); await UpdateLibraryPathAsync(lib); }" />
                         </td>
                         <td style="text-align:right; white-space:nowrap;">
-                            <button type="button" class="btn btn-secondary btn-sm" disabled="@_testingPath" @onclick="() => TestExistingPathAsync(lib)">Test Path</button>
-                            <button type="button" class="btn btn-danger btn-sm" @onclick="() => DeleteLibraryPathAsync(lib.Id)">Remove</button>
+                            <button type="button"
+                                    class="btn btn-secondary btn-sm"
+                                    disabled="@_testingPath"
+                                    data-tooltip="Check that this folder exists, is readable/writable, and count video files inside"
+                                    @onclick="() => TestExistingPathAsync(lib)">
+                                <Icon Name="check-circle" Size="13" />
+                                <span>Test Path</span>
+                            </button>
+                            <button type="button"
+                                    class="btn btn-danger btn-sm"
+                                    data-tooltip="Remove this folder and its indexed movies from the database (files on disk are untouched)"
+                                    @onclick="() => DeleteLibraryPathAsync(lib.Id)">
+                                <Icon Name="trash" Size="13" />
+                                <span>Remove</span>
+                            </button>
                         </td>
                     </tr>
                 }
@@ -78,11 +95,21 @@
             <input type="checkbox" @bind="_newPathRecursive" />
             <span>Recursive</span>
         </label>
-        <button type="button" class="btn btn-secondary" disabled="@_testingPath" @onclick="TestNewPathAsync">
-            @(_testingPath ? "Testing..." : "Test Path")
+        <button type="button"
+                class="btn btn-secondary"
+                disabled="@_testingPath"
+                data-tooltip="Verify this folder path exists, has read/write access, and count video files inside"
+                @onclick="TestNewPathAsync">
+            <Icon Name="check-circle" Size="15" />
+            <span>@(_testingPath ? "Testing..." : "Test Path")</span>
         </button>
-        <button type="button" class="btn btn-primary" disabled="@_addingPath" @onclick="AddLibraryPathAsync">
-            @(_addingPath ? "Adding..." : "Add Path")
+        <button type="button"
+                class="btn btn-primary"
+                disabled="@_addingPath"
+                data-tooltip="Add this folder to your movie library for scanning"
+                @onclick="AddLibraryPathAsync">
+            <Icon Name="plus" Size="15" />
+            <span>@(_addingPath ? "Adding..." : "Add Path")</span>
         </button>
     </div>
 
@@ -162,7 +189,7 @@
 <!-- 2. Third-Party APIs -->
 <section class="panel">
     <div class="panel-header">
-        <h2>2. Third-Party APIs (TMDB &amp; Subtitle Providers)</h2>
+        <h2><Icon Name="key" Size="18" /> 2. Third-Party APIs (TMDB &amp; Subtitle Providers)</h2>
     </div>
 
     <!-- TMDB -->
@@ -177,8 +204,12 @@
                     @(_settings.TmdbEnabled ? "Enabled" : "Disabled")
                 </span>
             </div>
-            <button class="btn btn-secondary btn-sm" disabled="@_testingTmdb" @onclick="TestTmdbAsync">
-                @(_testingTmdb ? "Testing..." : "Test Connection")
+            <button class="btn btn-secondary btn-sm"
+                    disabled="@_testingTmdb"
+                    data-tooltip="Verify that your TMDB Read Access Token is valid and reachable"
+                    @onclick="TestTmdbAsync">
+                <Icon Name="plug" Size="13" />
+                <span>@(_testingTmdb ? "Testing..." : "Test Connection")</span>
             </button>
         </div>
 
@@ -218,12 +249,26 @@
                 </div>
 
                 <div style="display:flex; align-items:center; gap:0.4rem;">
-                    <button class="btn btn-secondary btn-sm" disabled="@(idx == 0)" @onclick="() => MoveProvider(idx, -1)">&uarr; Up</button>
-                    <button class="btn btn-secondary btn-sm" disabled="@(idx == _providers.Count - 1)" @onclick="() => MoveProvider(idx, 1)">&darr; Down</button>
+                    <button class="btn btn-secondary btn-sm"
+                            disabled="@(idx == 0)"
+                            data-tooltip="Move this subtitle provider higher in search priority"
+                            @onclick="() => MoveProvider(idx, -1)">
+                        <Icon Name="arrow-up" Size="13" />
+                        <span>Up</span>
+                    </button>
+                    <button class="btn btn-secondary btn-sm"
+                            disabled="@(idx == _providers.Count - 1)"
+                            data-tooltip="Move this subtitle provider lower in search priority"
+                            @onclick="() => MoveProvider(idx, 1)">
+                        <Icon Name="arrow-down" Size="13" />
+                        <span>Down</span>
+                    </button>
                     <button class="btn btn-secondary btn-sm"
                             disabled="@(_testingProviderKey == provider.ProviderKey)"
+                            data-tooltip="Verify API credentials and check remaining daily quota for this provider"
                             @onclick="() => TestProviderAsync(provider)">
-                        @(_testingProviderKey == provider.ProviderKey ? "Testing..." : "Test Connection")
+                        <Icon Name="plug" Size="13" />
+                        <span>@(_testingProviderKey == provider.ProviderKey ? "Testing..." : "Test Connection")</span>
                     </button>
                 </div>
             </div>
@@ -264,7 +309,7 @@
 <!-- 3. Required Subtitle Languages -->
 <section class="panel">
     <div class="panel-header">
-        <h2>3. Required Subtitle Languages &amp; Encoding</h2>
+        <h2><Icon Name="languages" Size="18" /> 3. Required Subtitle Languages &amp; Encoding</h2>
     </div>
 
     <div class="lang-chips">
@@ -275,9 +320,12 @@
                     <input type="checkbox" @bind="lang.Enabled" />
                     <span><strong>@lang.Code.ToUpperInvariant()</strong> @lang.Name</span>
                 </label>
-                <button class="btn btn-danger btn-sm" style="padding:0.1rem 0.4rem;" title="Remove language"
+                <button class="btn btn-danger btn-sm"
+                        style="padding:0.15rem 0.35rem;"
+                        aria-label="Remove language"
+                        data-tooltip="Remove this language from your required subtitles list"
                         @onclick="() => RemoveLanguage(lang)">
-                    &times;
+                    <Icon Name="x" Size="12" />
                 </button>
             </div>
         }
@@ -291,8 +339,12 @@
                 <option value="@def.Iso1">@def.Name (@def.Iso1.ToUpperInvariant())</option>
             }
         </select>
-        <button class="btn btn-secondary btn-sm" disabled="@string.IsNullOrWhiteSpace(_selectedAddLanguageCode)" @onclick="AddLanguage">
-            Add Language
+        <button class="btn btn-secondary btn-sm"
+                disabled="@string.IsNullOrWhiteSpace(_selectedAddLanguageCode)"
+                data-tooltip="Add the selected language to your required subtitles list"
+                @onclick="AddLanguage">
+            <Icon Name="plus" Size="13" />
+            <span>Add Language</span>
         </button>
     </div>
 
@@ -321,7 +373,7 @@
 <!-- 4. Preview, Sync & MKV Build Preferences -->
 <section class="panel">
     <div class="panel-header">
-        <h2>4. Preview, Sync &amp; MKV Build Preferences</h2>
+        <h2><Icon Name="wrench" Size="18" /> 4. Preview, Sync &amp; MKV Build Preferences</h2>
     </div>
 
     <div class="settings-grid">
@@ -389,8 +441,12 @@
         </div>
 
         <div style="margin-top:0.5rem; display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
-            <button class="btn btn-secondary btn-sm" disabled="@_checkingTools" @onclick="CheckCliToolsAsync">
-                @(_checkingTools ? "Checking..." : "Check Tool Availability")
+            <button class="btn btn-secondary btn-sm"
+                    disabled="@_checkingTools"
+                    data-tooltip="Check whether ffmpeg, ffprobe, mkvmerge, alass, ffsubsync, and GPU encoders are installed"
+                    @onclick="CheckCliToolsAsync">
+                <Icon Name="shield-check" Size="14" />
+                <span>@(_checkingTools ? "Checking..." : "Check Tool Availability")</span>
             </button>
             @foreach (var tool in _toolStatuses)
             {
@@ -402,8 +458,12 @@
     </details>
 
     <div style="margin-top: 1rem; display:flex; justify-content:flex-end;">
-        <button class="btn btn-primary" disabled="@_saving" @onclick="SaveAllSettingsAsync">
-            @(_saving ? "Saving..." : "Save All Settings")
+        <button class="btn btn-primary"
+                disabled="@_saving"
+                data-tooltip="Save all settings, provider priorities, and required languages immediately"
+                @onclick="SaveAllSettingsAsync">
+            <Icon Name="save" Size="15" />
+            <span>@(_saving ? "Saving..." : "Save All Settings")</span>
         </button>
     </div>
 </section>
@@ -411,7 +471,7 @@
 <!-- 5. Database Maintenance -->
 <section class="panel" style="border-color: rgba(239, 68, 68, 0.35);">
     <div class="panel-header">
-        <h2>5. Database Maintenance</h2>
+        <h2><Icon Name="database" Size="18" /> 5. Database Maintenance</h2>
     </div>
 
     <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;">
@@ -425,19 +485,31 @@
 
         @if (!_confirmResetDb)
         {
-            <button class="btn btn-danger" disabled="@_resettingDb" @onclick="() => _confirmResetDb = true">
-                Reset Scanned Media
+            <button class="btn btn-danger"
+                    disabled="@_resettingDb"
+                    data-tooltip="Clear all scanned movies, cached posters, and previews from SQLite (your settings and files on disk are kept)"
+                    @onclick="() => _confirmResetDb = true">
+                <Icon Name="trash" Size="15" />
+                <span>Reset Scanned Media</span>
             </button>
         }
         else
         {
             <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
                 <span style="color:#fca5a5; font-size:0.84rem; font-weight:600;">Confirm wipe of scanned media?</span>
-                <button class="btn btn-danger btn-sm" disabled="@_resettingDb" @onclick="ResetScannedMediaAsync">
-                    @(_resettingDb ? "Resetting..." : "Yes, Reset Media DB")
+                <button class="btn btn-danger btn-sm"
+                        disabled="@_resettingDb"
+                        data-tooltip="Confirm clearing all indexed movies and cached posters from the database"
+                        @onclick="ResetScannedMediaAsync">
+                    <Icon Name="trash" Size="13" />
+                    <span>@(_resettingDb ? "Resetting..." : "Yes, Reset Media DB")</span>
                 </button>
-                <button class="btn btn-secondary btn-sm" disabled="@_resettingDb" @onclick="() => _confirmResetDb = false">
-                    Cancel
+                <button class="btn btn-secondary btn-sm"
+                        disabled="@_resettingDb"
+                        data-tooltip="Cancel database reset"
+                        @onclick="() => _confirmResetDb = false">
+                    <Icon Name="x" Size="13" />
+                    <span>Cancel</span>
                 </button>
             </div>
         }

@@ -17,6 +17,7 @@ public class BackgroundJobQueue(
     private readonly ConcurrentDictionary<Guid, long> _enqueueSequence = new();
     private readonly ConcurrentDictionary<Guid, byte> _cancelledJobs = new();
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _runningJobCts = new();
+    private readonly object _stateLock = new();
     private long _sequenceCounter;
 
     public async ValueTask<Guid> EnqueueAsync(BackgroundJobRequest request, CancellationToken cancellationToken = default)
@@ -29,7 +30,8 @@ public class BackgroundJobQueue(
             request.Title,
             "Waiting in queue...",
             0,
-            DateTime.UtcNow);
+            DateTime.UtcNow,
+            TranscodeRequest: request.TranscodeRequest);
 
         _enqueueSequence[request.JobId] = Interlocked.Increment(ref _sequenceCounter);
         _recentJobs[request.JobId] = initial;
@@ -46,27 +48,45 @@ public class BackgroundJobQueue(
     public IAsyncEnumerable<BackgroundJobRequest> DequeueAllAsync(CancellationToken cancellationToken) =>
         _channel.Reader.ReadAllAsync(cancellationToken);
 
-    public void UpdateState(JobProgressUpdate update)
+    public bool UpdateState(JobProgressUpdate update)
     {
-        _recentJobs.TryGetValue(update.JobId, out var existing);
-
-        var startedAt = existing?.StartedAtUtc
-                        ?? update.StartedAtUtc
-                        ?? (update.Status == BackgroundJobStatus.Running ? update.TimestampUtc : (DateTime?)null);
-
-        DateTime? completedAt = existing?.CompletedAtUtc ?? update.CompletedAtUtc;
-        if (completedAt is null && update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
+        lock (_stateLock)
         {
-            completedAt = update.TimestampUtc;
+            _recentJobs.TryGetValue(update.JobId, out var existing);
+
+            // Never allow a late/out-of-order progress tick to overwrite a terminal job state
+            if (existing is not null && IsTerminal(existing.Status))
+            {
+                return false;
+            }
+
+            var startedAt = existing?.StartedAtUtc
+                            ?? update.StartedAtUtc
+                            ?? (update.Status == BackgroundJobStatus.Running ? update.TimestampUtc : (DateTime?)null);
+
+            DateTime? completedAt = existing?.CompletedAtUtc ?? update.CompletedAtUtc;
+            if (completedAt is null && IsTerminal(update.Status))
+            {
+                completedAt = update.TimestampUtc;
+            }
+
+            _recentJobs[update.JobId] = update with
+            {
+                StartedAtUtc = startedAt,
+                CompletedAtUtc = completedAt,
+                TranscodeRequest = existing?.TranscodeRequest ?? update.TranscodeRequest
+            };
         }
 
-        _recentJobs[update.JobId] = update with
-        {
-            StartedAtUtc = startedAt,
-            CompletedAtUtc = completedAt
-        };
         TrimOldJobs();
+        return true;
     }
+
+    public bool IsJobTerminal(Guid jobId) =>
+        _recentJobs.TryGetValue(jobId, out var existing) && IsTerminal(existing.Status);
+
+    private static bool IsTerminal(BackgroundJobStatus status) =>
+        status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled;
 
     public IReadOnlyList<JobProgressUpdate> GetRecentJobs()
     {
@@ -108,30 +128,48 @@ public class BackgroundJobQueue(
 
     public bool TryCancelJob(Guid jobId)
     {
-        if (!_recentJobs.TryGetValue(jobId, out var existing))
-            return false;
+        JobProgressUpdate? cancelledToNotify = null;
+        CancellationTokenSource? ctsToCancel = null;
 
-        if (existing.Status is not (BackgroundJobStatus.Queued or BackgroundJobStatus.Running))
-            return false;
-
-        _cancelledJobs[jobId] = 1;
-        logger.LogWarning("[JobQueue] Cancellation requested for job {JobId} ('{Title}', status={Status})",
-            jobId, existing.Title, existing.Status);
-
-        if (_runningJobCts.TryGetValue(jobId, out var cts))
+        lock (_stateLock)
         {
-            try { cts.Cancel(); } catch { }
-        }
-        else if (existing.Status == BackgroundJobStatus.Queued)
-        {
-            var cancelled = existing with
+            if (!_recentJobs.TryGetValue(jobId, out var existing))
+                return false;
+
+            if (IsTerminal(existing.Status))
+                return false;
+
+            _cancelledJobs[jobId] = 1;
+            logger.LogWarning("[JobQueue] Cancellation requested for job {JobId} ('{Title}', status={Status})",
+                jobId, existing.Title, existing.Status);
+
+            if (_runningJobCts.TryGetValue(jobId, out var cts))
             {
-                Status = BackgroundJobStatus.Cancelled,
-                Message = "Cancelled while queued.",
-                TimestampUtc = DateTime.UtcNow
-            };
-            _recentJobs[jobId] = cancelled;
-            _ = notifier.NotifyAsync(cancelled);
+                ctsToCancel = cts;
+            }
+            else
+            {
+                var now = DateTime.UtcNow;
+                cancelledToNotify = existing with
+                {
+                    Status = BackgroundJobStatus.Cancelled,
+                    Message = existing.Status == BackgroundJobStatus.Queued
+                        ? "Cancelled while queued."
+                        : "Cancelled (no active worker).",
+                    TimestampUtc = now,
+                    CompletedAtUtc = existing.CompletedAtUtc ?? now
+                };
+                _recentJobs[jobId] = cancelledToNotify;
+            }
+        }
+
+        if (ctsToCancel is not null)
+        {
+            try { ctsToCancel.Cancel(); } catch { }
+        }
+        else if (cancelledToNotify is not null)
+        {
+            _ = notifier.NotifyAsync(cancelledToNotify);
         }
 
         return true;

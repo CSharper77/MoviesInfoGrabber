@@ -8,87 +8,96 @@
 
 <PageTitle>Movies Dashboard — MovieInfo</PageTitle>
 
-<div class="page-header">
-    <div>
-        <h1>Movies Dashboard</h1>
-        <p class="subtitle-muted">Inspect tracks, check subtitle &amp; poster coverage, sync timing, and package clean MKVs.</p>
-    </div>
-    <button class="btn btn-primary" disabled="@_isScanning" @onclick="StartLibraryScanAsync">
-        @if (_isScanning)
-        {
-            <span>Scanning Library...</span>
-        }
-        else
-        {
-            <span>&#8635; Scan Library</span>
-        }
-    </button>
-</div>
-
-<!-- Summary Strip -->
-<div class="summary-strip">
-    <div class="stat-card">
-        <span class="stat-label">Total Movies</span>
-        <span class="stat-value accent">@_summary.TotalMovies</span>
-    </div>
-    <div class="stat-card">
-        <span class="stat-label">Complete</span>
-        <span class="stat-value success">@_summary.CompleteCount</span>
-    </div>
-    <div class="stat-card">
-        <span class="stat-label">Missing Subtitles</span>
-        <span class="stat-value @(_summary.MissingSubtitlesCount > 0 ? "danger" : "success")">@_summary.MissingSubtitlesCount</span>
-    </div>
-    <div class="stat-card">
-        <span class="stat-label">Missing Posters</span>
-        <span class="stat-value @(_summary.MissingPostersCount > 0 ? "warning" : "success")">@_summary.MissingPostersCount</span>
-    </div>
-    <div class="stat-card">
-        <span class="stat-label">Needs Muxing</span>
-        <span class="stat-value @(_summary.NeedsMuxingCount > 0 ? "warning" : "success")">@_summary.NeedsMuxingCount</span>
-    </div>
-</div>
-
-<!-- Toolbar -->
-<div class="toolbar">
-    <div class="toolbar-group">
-        <input class="input input-search"
-               type="search"
-               placeholder="Search title, year, codec (HEVC/H.264), resolution..."
-               value="@_search"
-               @oninput="OnSearchInputAsync" />
-
-        <select class="select" value="@_sort" @onchange="OnSortChangedAsync">
-            <option value="@MovieSortOption.RecentlyAdded">Sort: Recently Added (Newest First)</option>
-            <option value="@MovieSortOption.TitleAsc">Sort: Title (A–Z)</option>
-            <option value="@MovieSortOption.TitleDesc">Sort: Title (Z–A)</option>
-            <option value="@MovieSortOption.YearDesc">Sort: Year (Newest)</option>
-            <option value="@MovieSortOption.YearAsc">Sort: Year (Oldest)</option>
-            <option value="@MovieSortOption.FileSizeDesc">Sort: Largest File</option>
-        </select>
+<div class="dashboard-sticky-header">
+    <div class="page-header">
+        <div>
+            <h1><Icon Name="film" Size="24" /> Movies Dashboard</h1>
+            <p class="subtitle-muted">Inspect tracks, check subtitle &amp; poster coverage, sync timing, and package clean MKVs.</p>
+        </div>
+        <button class="btn btn-primary"
+                disabled="@_isScanning"
+                data-tooltip="Scan enabled library folders for new, changed, or deleted movies, subtitles, and posters"
+                @onclick="StartLibraryScanAsync">
+            <Icon Name="refresh" Size="15" CssClass="@(_isScanning ? "icon-spin" : null)" />
+            <span>@(_isScanning ? "Scanning Library..." : "Scan Library")</span>
+        </button>
     </div>
 
-    <div class="filter-pills">
-        <button class="pill-btn @(_filter == MovieFilterType.All ? "active" : "")"
-                @onclick="() => SetFilterAsync(MovieFilterType.All)">
-            All (@_summary.TotalMovies)
-        </button>
-        <button class="pill-btn @(_filter == MovieFilterType.MissingSubtitles ? "active" : "")"
-                @onclick="() => SetFilterAsync(MovieFilterType.MissingSubtitles)">
-            Missing Subtitles (@_summary.MissingSubtitlesCount)
-        </button>
-        <button class="pill-btn @(_filter == MovieFilterType.MissingPoster ? "active" : "")"
-                @onclick="() => SetFilterAsync(MovieFilterType.MissingPoster)">
-            Missing Poster (@_summary.MissingPostersCount)
-        </button>
-        <button class="pill-btn @(_filter == MovieFilterType.NeedsMuxing ? "active" : "")"
-                @onclick="() => SetFilterAsync(MovieFilterType.NeedsMuxing)">
-            Needs Muxing (@_summary.NeedsMuxingCount)
-        </button>
-        <button class="pill-btn @(_filter == MovieFilterType.Complete ? "active" : "")"
-                @onclick="() => SetFilterAsync(MovieFilterType.Complete)">
-            Complete (@_summary.CompleteCount)
-        </button>
+    <!-- Summary Strip -->
+    <div class="summary-strip">
+        <div class="stat-card">
+            <span class="stat-label"><Icon Name="film" Size="13" /> Total Movies</span>
+            <span class="stat-value accent">@_summary.TotalMovies</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label"><Icon Name="check-circle" Size="13" /> Complete</span>
+            <span class="stat-value success">@_summary.CompleteCount</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label"><Icon Name="captions" Size="13" /> Missing Subtitles</span>
+            <span class="stat-value @(_summary.MissingSubtitlesCount > 0 ? "danger" : "success")">@_summary.MissingSubtitlesCount</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label"><Icon Name="image" Size="13" /> Missing Posters</span>
+            <span class="stat-value @(_summary.MissingPostersCount > 0 ? "warning" : "success")">@_summary.MissingPostersCount</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label"><Icon Name="package" Size="13" /> Needs Muxing</span>
+            <span class="stat-value @(_summary.NeedsMuxingCount > 0 ? "warning" : "success")">@_summary.NeedsMuxingCount</span>
+        </div>
+    </div>
+
+    <!-- Toolbar -->
+    <div class="toolbar">
+        <div class="toolbar-group">
+            <input class="input input-search"
+                   type="search"
+                   placeholder="Search title, year, codec (HEVC/H.264), resolution..."
+                   value="@_search"
+                   @oninput="OnSearchInputAsync" />
+
+            <select class="select" value="@_sort" @onchange="OnSortChangedAsync">
+                <option value="@MovieSortOption.RecentlyAdded">Sort: Recently Added (Newest First)</option>
+                <option value="@MovieSortOption.TitleAsc">Sort: Title (A–Z)</option>
+                <option value="@MovieSortOption.TitleDesc">Sort: Title (Z–A)</option>
+                <option value="@MovieSortOption.YearDesc">Sort: Year (Newest)</option>
+                <option value="@MovieSortOption.YearAsc">Sort: Year (Oldest)</option>
+                <option value="@MovieSortOption.FileSizeDesc">Sort: Largest File</option>
+            </select>
+        </div>
+
+        <div class="filter-pills">
+            <button class="pill-btn @(_filter == MovieFilterType.All ? "active" : "")"
+                    data-tooltip="Show all movies in your library"
+                    @onclick="() => SetFilterAsync(MovieFilterType.All)">
+                <Icon Name="layers" Size="13" />
+                <span>All (@_summary.TotalMovies)</span>
+            </button>
+            <button class="pill-btn @(_filter == MovieFilterType.MissingSubtitles ? "active" : "")"
+                    data-tooltip="Show movies missing one or more required subtitle languages"
+                    @onclick="() => SetFilterAsync(MovieFilterType.MissingSubtitles)">
+                <Icon Name="captions" Size="13" />
+                <span>Missing Subtitles (@_summary.MissingSubtitlesCount)</span>
+            </button>
+            <button class="pill-btn @(_filter == MovieFilterType.MissingPoster ? "active" : "")"
+                    data-tooltip="Show movies without an embedded MKV poster"
+                    @onclick="() => SetFilterAsync(MovieFilterType.MissingPoster)">
+                <Icon Name="image" Size="13" />
+                <span>Missing Poster (@_summary.MissingPostersCount)</span>
+            </button>
+            <button class="pill-btn @(_filter == MovieFilterType.NeedsMuxing ? "active" : "")"
+                    data-tooltip="Show movies that need MKV compilation (non-MKV file, unmuxed .srt, or unembedded TMDB poster)"
+                    @onclick="() => SetFilterAsync(MovieFilterType.NeedsMuxing)">
+                <Icon Name="package" Size="13" />
+                <span>Needs Muxing (@_summary.NeedsMuxingCount)</span>
+            </button>
+            <button class="pill-btn @(_filter == MovieFilterType.Complete ? "active" : "")"
+                    data-tooltip="Show MKV movies with an embedded poster and all required subtitles embedded"
+                    @onclick="() => SetFilterAsync(MovieFilterType.Complete)">
+                <Icon Name="check-circle" Size="13" />
+                <span>Complete (@_summary.CompleteCount)</span>
+            </button>
+        </div>
     </div>
 </div>
 
@@ -106,15 +115,24 @@ else if (_movies.Count == 0)
             <h2>No movies scanned yet</h2>
             <p>Add your movie folder(s) on the Settings page, then click <strong>Scan Library</strong> to index your collection.</p>
             <div style="display:flex; justify-content:center; gap:0.65rem; margin-top:1rem;">
-                <a class="btn btn-primary" href="/settings">Open Settings</a>
-                <button class="btn btn-secondary" @onclick="StartLibraryScanAsync">Scan Library Now</button>
+                <a class="btn btn-primary" href="/settings" data-tooltip="Configure movie library folders and API keys">
+                    <Icon Name="settings" Size="15" />
+                    <span>Open Settings</span>
+                </a>
+                <button class="btn btn-secondary" data-tooltip="Start scanning your enabled library folders" @onclick="StartLibraryScanAsync">
+                    <Icon Name="refresh" Size="15" />
+                    <span>Scan Library Now</span>
+                </button>
             </div>
         }
         else
         {
             <h2>No movies match the current filter</h2>
             <p>Try clearing your search query or switching to the <strong>All</strong> filter.</p>
-            <button class="btn btn-secondary" style="margin-top:0.75rem;" @onclick="ResetFiltersAsync">Reset Filters</button>
+            <button class="btn btn-secondary" style="margin-top:0.75rem;" data-tooltip="Clear the search box and switch back to showing all movies" @onclick="ResetFiltersAsync">
+                <Icon Name="rotate-ccw" Size="14" />
+                <span>Reset Filters</span>
+            </button>
         }
     </div>
 }
