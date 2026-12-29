@@ -19,7 +19,8 @@ using MovieInfo.Web.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Clean timestamped console logs ideal for `docker logs -f`
+// Clean timestamped console logs ideal for `docker logs -f` + in-memory ring buffer for /logs UI
+var appLogStore = new InMemoryAppLogStore(capacity: 2500);
 builder.Logging.ClearProviders();
 builder.Logging.AddSimpleConsole(options =>
 {
@@ -27,6 +28,8 @@ builder.Logging.AddSimpleConsole(options =>
     options.SingleLine = true;
     options.IncludeScopes = false;
 });
+builder.Logging.AddProvider(appLogStore.CreateLoggerProvider());
+builder.Services.AddSingleton<IAppLogStore>(appLogStore);
 
 var dataPaths = new AppDataPaths(builder.Configuration);
 var keysDir = Path.Combine(dataPaths.DataDirectory, "keys");
@@ -169,6 +172,58 @@ app.UseAntiforgery();
 
 // Health check endpoint
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", timestampUtc = DateTime.UtcNow }));
+
+// Export captured in-memory application logs as plain text
+app.MapGet("/api/logs/export", (IAppLogStore logStore, string? levels, string? errorType, string? exceptionClass, string? search) =>
+{
+    var entries = logStore.GetEntries().AsEnumerable();
+    if (!string.IsNullOrWhiteSpace(levels))
+    {
+        var allowed = levels.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => Enum.TryParse<AppLogLevel>(s, true, out var lvl) ? (AppLogLevel?)lvl : null)
+            .Where(l => l.HasValue)
+            .Select(l => l!.Value)
+            .ToHashSet();
+        if (allowed.Count > 0)
+            entries = entries.Where(e => allowed.Contains(e.Level));
+    }
+    if (!string.IsNullOrWhiteSpace(errorType) && !string.Equals(errorType, "All", StringComparison.OrdinalIgnoreCase))
+    {
+        entries = string.Equals(errorType, "Exceptions", StringComparison.OrdinalIgnoreCase)
+            ? entries.Where(e => !string.IsNullOrWhiteSpace(e.ExceptionType))
+            : entries.Where(e => string.Equals(e.ErrorType, errorType, StringComparison.OrdinalIgnoreCase));
+    }
+    if (!string.IsNullOrWhiteSpace(exceptionClass) && !string.Equals(exceptionClass, "All", StringComparison.OrdinalIgnoreCase))
+    {
+        entries = entries.Where(e => string.Equals(e.ExceptionType, exceptionClass, StringComparison.OrdinalIgnoreCase));
+    }
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        var q = search.Trim();
+        entries = entries.Where(e =>
+            e.Message.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            e.Category.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            e.ErrorType.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            (e.ExceptionType?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) ||
+            (e.ExceptionDetails?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false));
+    }
+
+    var sb = new StringBuilder();
+    foreach (var e in entries)
+    {
+        sb.Append('[').Append(e.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff")).Append("] ");
+        sb.Append('[').Append(e.Level.ToString().ToUpperInvariant()).Append("] ");
+        sb.Append('[').Append(e.ErrorType).Append("] ");
+        sb.Append(e.Category).Append(": ").AppendLine(e.Message);
+        if (!string.IsNullOrWhiteSpace(e.ExceptionDetails))
+        {
+            sb.AppendLine(e.ExceptionDetails);
+        }
+    }
+
+    var fileName = $"movieinfo-logs-{DateTime.Now:yyyyMMdd-HHmmss}.log";
+    return Results.File(Encoding.UTF8.GetBytes(sb.ToString()), "text/plain; charset=utf-8", fileName);
+});
 
 // Poster serving endpoint (Priority: 1. Embedded extracted cover -> 2. Cached TMDB poster -> 404)
 app.MapGet("/api/posters/{movieId:int}", async (

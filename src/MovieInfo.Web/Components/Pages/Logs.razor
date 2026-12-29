@@ -1,0 +1,615 @@
+@page "/logs"
+@implements IDisposable
+@inject IAppLogStore LogStore
+
+<PageTitle>Application Logs — MovieInfo</PageTitle>
+
+<div class="dashboard-sticky-header">
+    <div class="page-header">
+        <div>
+            <h1><Icon Name="terminal" Size="24" /> Application Logs</h1>
+            <p class="subtitle-muted">
+                Live color-coded server, FFmpeg, MKV muxing, subtitle, and HTTP logs (buffer: @_allEntries.Count / @LogStore.Capacity).
+            </p>
+        </div>
+
+        <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+            <button type="button"
+                    class="btn @(_paused ? "btn-secondary" : "btn-secondary")"
+                    data-tooltip="@(_paused ? "Resume streaming new live log entries" : "Pause live updates while inspecting logs")"
+                    @onclick="TogglePause">
+                <span class="log-live-dot @(_paused ? "paused" : "")"></span>
+                <span>@(_paused ? $"Paused{(_pendingWhilePaused > 0 ? $" (+{_pendingWhilePaused})" : "")}" : "Live")</span>
+            </button>
+
+            <button type="button"
+                    class="btn btn-secondary"
+                    data-tooltip="Switch between newest logs at the top or oldest at the top"
+                    @onclick="ToggleSortOrder">
+                <Icon Name="@(_newestFirst ? "arrow-down" : "arrow-up")" Size="14" />
+                <span>@(_newestFirst ? "Newest First" : "Oldest First")</span>
+            </button>
+
+            <a class="btn btn-secondary"
+               href="@BuildExportUrl()"
+               target="_blank"
+               data-tooltip="Download the currently filtered logs as a plain-text .log file">
+                <Icon Name="download" Size="14" />
+                <span>Export .log</span>
+            </a>
+
+            <button type="button"
+                    class="btn btn-danger"
+                    disabled="@(_allEntries.Count == 0)"
+                    data-tooltip="Clear all captured in-memory logs from this monitor"
+                    @onclick="ClearLogs">
+                <Icon Name="trash" Size="14" />
+                <span>Clear</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- Summary Strip (click any card to quick-filter) -->
+    <div class="summary-strip">
+        <div class="stat-card stat-card-clickable"
+             data-tooltip="Show all log levels"
+             @onclick="SelectAllLevels">
+            <span class="stat-label"><Icon Name="terminal" Size="13" /> Total Logs</span>
+            <span class="stat-value accent">@_allEntries.Count</span>
+        </div>
+        <div class="stat-card stat-card-clickable"
+             data-tooltip="Filter to Critical and Error logs only"
+             @onclick="SelectErrorsOnly">
+            <span class="stat-label"><Icon Name="alert-circle" Size="13" /> Errors &amp; Critical</span>
+            <span class="stat-value @((_criticalCount + _errorCount) > 0 ? "danger" : "success")">@(_criticalCount + _errorCount)</span>
+        </div>
+        <div class="stat-card stat-card-clickable"
+             data-tooltip="Filter to Warning logs only"
+             @onclick="() => SelectSingleLevel(AppLogLevel.Warning)">
+            <span class="stat-label"><Icon Name="alert-triangle" Size="13" /> Warnings</span>
+            <span class="stat-value @(_warningCount > 0 ? "warning" : "success")">@_warningCount</span>
+        </div>
+        <div class="stat-card stat-card-clickable"
+             data-tooltip="Filter to Information logs only"
+             @onclick="() => SelectSingleLevel(AppLogLevel.Information)">
+            <span class="stat-label"><Icon Name="info" Size="13" /> Information</span>
+            <span class="stat-value accent">@_infoCount</span>
+        </div>
+        <div class="stat-card stat-card-clickable"
+             data-tooltip="Filter to Debug and Trace logs only"
+             @onclick="SelectDebugAndTrace">
+            <span class="stat-label"><Icon Name="bug" Size="13" /> Debug &amp; Trace</span>
+            <span class="stat-value" style="color:#c4b5fd;">@(_debugCount + _traceCount)</span>
+        </div>
+    </div>
+
+    <!-- Filters Toolbar -->
+    <div class="log-toolbar">
+        <div class="log-toolbar-row">
+            <div class="toolbar-group" style="flex:1;">
+                <input class="input input-search"
+                       style="flex:1; min-width:220px;"
+                       type="search"
+                       placeholder="Search message, category, exception, stack trace..."
+                       value="@_search"
+                       @oninput="OnSearchInput" />
+
+                <select class="select"
+                        value="@_selectedErrorType"
+                        data-tooltip="Filter logs by subsystem or error category"
+                        @onchange="OnErrorTypeChanged">
+                    <option value="All">All Types / Subsystems</option>
+                    <option value="Exceptions">Exceptions Only (With Stack Trace)</option>
+                    @foreach (var errType in _availableErrorTypes)
+                    {
+                        <option value="@errType">@errType</option>
+                    }
+                </select>
+
+                @if (_availableExceptionClasses.Count > 0)
+                {
+                    <select class="select"
+                            value="@_selectedExceptionClass"
+                            data-tooltip="Filter by specific .NET exception type"
+                            @onchange="OnExceptionClassChanged">
+                        <option value="All">All Exception Classes (@_availableExceptionClasses.Count)</option>
+                        @foreach (var exType in _availableExceptionClasses)
+                        {
+                            <option value="@exType">@exType</option>
+                        }
+                    </select>
+                }
+
+                @if (HasActiveFilters)
+                {
+                    <button type="button"
+                            class="btn btn-secondary btn-sm"
+                            data-tooltip="Reset all log level, type, and search filters"
+                            @onclick="ResetFilters">
+                        <Icon Name="rotate-ccw" Size="13" />
+                        <span>Reset</span>
+                    </button>
+                }
+            </div>
+        </div>
+
+        <div class="log-toolbar-row">
+            <div class="filter-pills">
+                <button type="button"
+                        class="log-level-pill lvl-crit @(_enabledLevels.Contains(AppLogLevel.Critical) ? "active" : "")"
+                        data-tooltip="Toggle Critical logs"
+                        @onclick="() => ToggleLevel(AppLogLevel.Critical)">
+                    <span class="log-level-dot" style="background:#f43f5e;"></span>
+                    <span>Critical (@_criticalCount)</span>
+                </button>
+                <button type="button"
+                        class="log-level-pill lvl-err @(_enabledLevels.Contains(AppLogLevel.Error) ? "active" : "")"
+                        data-tooltip="Toggle Error logs"
+                        @onclick="() => ToggleLevel(AppLogLevel.Error)">
+                    <span class="log-level-dot" style="background:#ef4444;"></span>
+                    <span>Error (@_errorCount)</span>
+                </button>
+                <button type="button"
+                        class="log-level-pill lvl-warn @(_enabledLevels.Contains(AppLogLevel.Warning) ? "active" : "")"
+                        data-tooltip="Toggle Warning logs"
+                        @onclick="() => ToggleLevel(AppLogLevel.Warning)">
+                    <span class="log-level-dot" style="background:#f59e0b;"></span>
+                    <span>Warning (@_warningCount)</span>
+                </button>
+                <button type="button"
+                        class="log-level-pill lvl-info @(_enabledLevels.Contains(AppLogLevel.Information) ? "active" : "")"
+                        data-tooltip="Toggle Information logs"
+                        @onclick="() => ToggleLevel(AppLogLevel.Information)">
+                    <span class="log-level-dot" style="background:#38bdf8;"></span>
+                    <span>Info (@_infoCount)</span>
+                </button>
+                <button type="button"
+                        class="log-level-pill lvl-dbg @(_enabledLevels.Contains(AppLogLevel.Debug) ? "active" : "")"
+                        data-tooltip="Toggle Debug logs"
+                        @onclick="() => ToggleLevel(AppLogLevel.Debug)">
+                    <span class="log-level-dot" style="background:#8b5cf6;"></span>
+                    <span>Debug (@_debugCount)</span>
+                </button>
+                <button type="button"
+                        class="log-level-pill lvl-trc @(_enabledLevels.Contains(AppLogLevel.Trace) ? "active" : "")"
+                        data-tooltip="Toggle Trace logs"
+                        @onclick="() => ToggleLevel(AppLogLevel.Trace)">
+                    <span class="log-level-dot" style="background:#64748b;"></span>
+                    <span>Trace (@_traceCount)</span>
+                </button>
+            </div>
+
+            <div class="filter-pills">
+                <button type="button"
+                        class="pill-btn @(IsAllLevelsSelected ? "active" : "")"
+                        data-tooltip="Enable all log levels"
+                        @onclick="SelectAllLevels">
+                    All Levels
+                </button>
+                <button type="button"
+                        class="pill-btn @(IsErrorsOnlySelected ? "active" : "")"
+                        data-tooltip="Show only Critical and Error entries"
+                        @onclick="SelectErrorsOnly">
+                    Errors Only
+                </button>
+                <button type="button"
+                        class="pill-btn @(IsWarnAndErrorSelected ? "active" : "")"
+                        data-tooltip="Show Warning, Error, and Critical entries"
+                        @onclick="SelectWarnAndError">
+                    Warn + Error
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Log Console Output -->
+@{
+    var filtered = GetFilteredEntries();
+    var displayed = filtered.Take(_displayLimit).ToList();
+}
+
+@if (filtered.Count == 0)
+{
+    <div class="empty-state">
+        <h2>No log entries match your filters</h2>
+        <p>Try enabling more log levels, changing the error type filter, or clearing your search query.</p>
+        @if (HasActiveFilters)
+        {
+            <button type="button"
+                    class="btn btn-secondary"
+                    style="margin-top:0.75rem;"
+                    data-tooltip="Reset all log filters"
+                    @onclick="ResetFilters">
+                <Icon Name="rotate-ccw" Size="14" />
+                <span>Reset Filters</span>
+            </button>
+        }
+    </div>
+}
+else
+{
+    <div class="log-console">
+        <div class="log-console-header">
+            <span>
+                Showing <strong>@displayed.Count</strong> of <strong>@filtered.Count</strong> matching log entries
+                @if (filtered.Count != _allEntries.Count)
+                {
+                    <span> (from @_allEntries.Count total)</span>
+                }
+            </span>
+            <span>Click any entry with an exception badge to expand its stack trace</span>
+        </div>
+
+        @foreach (var entry in displayed)
+        {
+            var hasEx = !string.IsNullOrWhiteSpace(entry.ExceptionDetails);
+            var isExpanded = hasEx && _expandedIds.Contains(entry.Id);
+            var lvlClass = GetLevelCssClass(entry.Level);
+
+            <div class="log-row @lvlClass @(hasEx ? "has-exception" : "")"
+                 @key="entry.Id"
+                 @onclick="() => { if (hasEx) ToggleException(entry.Id); }">
+                <div class="log-row-main">
+                    <span class="log-time" data-tooltip="@entry.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff")">
+                        @entry.TimestampUtc.ToLocalTime().ToString("HH:mm:ss.fff")
+                    </span>
+                    <span class="log-badge">@GetLevelShortLabel(entry.Level)</span>
+                    <span class="log-domain" data-tooltip="Error / Subsystem category">@entry.ErrorType</span>
+                    <span class="log-category" data-tooltip="@entry.Category">@entry.ShortCategory</span>
+                    <span class="log-msg">@entry.Message</span>
+
+                    @if (hasEx)
+                    {
+                        <span class="tag tag-missing" style="white-space:nowrap;" data-tooltip="Click row to toggle stack trace">
+                            <Icon Name="@(isExpanded ? "chevron-down" : "chevron-right")" Size="12" />
+                            <span>@entry.ExceptionType</span>
+                        </span>
+                    }
+                </div>
+
+                @if (isExpanded)
+                {
+                    <pre class="log-stacktrace">@entry.ExceptionDetails</pre>
+                }
+            </div>
+        }
+
+        @if (filtered.Count > displayed.Count)
+        {
+            <div style="padding:0.75rem; text-align:center; background:var(--bg-secondary); border-top:1px solid var(--border-subtle);">
+                <button type="button"
+                        class="btn btn-secondary btn-sm"
+                        data-tooltip="Load 500 more matching log entries"
+                        @onclick="() => _displayLimit += 500">
+                    <Icon Name="plus" Size="13" />
+                    <span>Show More (@(filtered.Count - displayed.Count) remaining)</span>
+                </button>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private static readonly string[] DefaultErrorTypes =
+    [
+        "Transcode / FFmpeg",
+        "MKV Muxing",
+        "Subtitles & Sync",
+        "Library & Jobs",
+        "TMDB / Posters",
+        "HTTP / UI & Streams",
+        "Database",
+        "Network / Timeout",
+        "File System / IO",
+        "Startup & System"
+    ];
+
+    private List<AppLogEntry> _allEntries = [];
+    private List<string> _availableErrorTypes = [.. DefaultErrorTypes];
+    private List<string> _availableExceptionClasses = [];
+    private readonly HashSet<AppLogLevel> _enabledLevels =
+    [
+        AppLogLevel.Critical,
+        AppLogLevel.Error,
+        AppLogLevel.Warning,
+        AppLogLevel.Information,
+        AppLogLevel.Debug,
+        AppLogLevel.Trace
+    ];
+    private readonly HashSet<long> _expandedIds = [];
+
+    private string _search = string.Empty;
+    private string _selectedErrorType = "All";
+    private string _selectedExceptionClass = "All";
+    private bool _newestFirst = true;
+    private bool _paused;
+    private int _pendingWhilePaused;
+    private int _displayLimit = 400;
+
+    private int _criticalCount;
+    private int _errorCount;
+    private int _warningCount;
+    private int _infoCount;
+    private int _debugCount;
+    private int _traceCount;
+
+    private volatile bool _dirty;
+    private bool _disposed;
+    private System.Threading.Timer? _refreshTimer;
+
+    private bool IsAllLevelsSelected => _enabledLevels.Count == 6;
+
+    private bool IsErrorsOnlySelected =>
+        _enabledLevels.Count == 2 &&
+        _enabledLevels.Contains(AppLogLevel.Critical) &&
+        _enabledLevels.Contains(AppLogLevel.Error);
+
+    private bool IsWarnAndErrorSelected =>
+        _enabledLevels.Count == 3 &&
+        _enabledLevels.Contains(AppLogLevel.Critical) &&
+        _enabledLevels.Contains(AppLogLevel.Error) &&
+        _enabledLevels.Contains(AppLogLevel.Warning);
+
+    private bool HasActiveFilters =>
+        !IsAllLevelsSelected ||
+        !string.Equals(_selectedErrorType, "All", StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(_selectedExceptionClass, "All", StringComparison.OrdinalIgnoreCase) ||
+        !string.IsNullOrWhiteSpace(_search);
+
+    protected override void OnInitialized()
+    {
+        RefreshSnapshot();
+        LogStore.OnLogAdded += HandleLogAdded;
+        _refreshTimer = new System.Threading.Timer(_ =>
+        {
+            if (_disposed || !_dirty) return;
+            _dirty = false;
+            _ = InvokeAsync(() =>
+            {
+                if (_disposed) return;
+                if (!_paused)
+                    RefreshSnapshot();
+                StateHasChanged();
+            });
+        }, null, TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(300));
+    }
+
+    private void HandleLogAdded(AppLogEntry entry)
+    {
+        if (_disposed) return;
+        if (_paused)
+        {
+            Interlocked.Increment(ref _pendingWhilePaused);
+        }
+        _dirty = true;
+    }
+
+    private void RefreshSnapshot()
+    {
+        _allEntries = LogStore.GetEntries().ToList();
+        _pendingWhilePaused = 0;
+
+        _criticalCount = 0;
+        _errorCount = 0;
+        _warningCount = 0;
+        _infoCount = 0;
+        _debugCount = 0;
+        _traceCount = 0;
+
+        var errorTypeSet = new HashSet<string>(DefaultErrorTypes, StringComparer.OrdinalIgnoreCase);
+        var exClassSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var e in _allEntries)
+        {
+            switch (e.Level)
+            {
+                case AppLogLevel.Critical: _criticalCount++; break;
+                case AppLogLevel.Error: _errorCount++; break;
+                case AppLogLevel.Warning: _warningCount++; break;
+                case AppLogLevel.Information: _infoCount++; break;
+                case AppLogLevel.Debug: _debugCount++; break;
+                case AppLogLevel.Trace: _traceCount++; break;
+            }
+
+            if (!string.IsNullOrWhiteSpace(e.ErrorType))
+                errorTypeSet.Add(e.ErrorType);
+
+            if (!string.IsNullOrWhiteSpace(e.ExceptionType))
+                exClassSet.Add(e.ExceptionType);
+        }
+
+        _availableErrorTypes = errorTypeSet.ToList();
+        _availableExceptionClasses = exClassSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+
+        if (!string.Equals(_selectedExceptionClass, "All", StringComparison.OrdinalIgnoreCase) &&
+            !exClassSet.Contains(_selectedExceptionClass))
+        {
+            _selectedExceptionClass = "All";
+        }
+    }
+
+    private List<AppLogEntry> GetFilteredEntries()
+    {
+        IEnumerable<AppLogEntry> query = _allEntries;
+
+        if (!IsAllLevelsSelected)
+        {
+            query = query.Where(e => _enabledLevels.Contains(e.Level));
+        }
+
+        if (!string.Equals(_selectedErrorType, "All", StringComparison.OrdinalIgnoreCase))
+        {
+            query = string.Equals(_selectedErrorType, "Exceptions", StringComparison.OrdinalIgnoreCase)
+                ? query.Where(e => !string.IsNullOrWhiteSpace(e.ExceptionType))
+                : query.Where(e => string.Equals(e.ErrorType, _selectedErrorType, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.Equals(_selectedExceptionClass, "All", StringComparison.OrdinalIgnoreCase))
+        {
+            query = query.Where(e => string.Equals(e.ExceptionType, _selectedExceptionClass, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (!string.IsNullOrWhiteSpace(_search))
+        {
+            var q = _search.Trim();
+            query = query.Where(e =>
+                e.Message.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                e.Category.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                e.ErrorType.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                (e.ExceptionType?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (e.ExceptionDetails?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false));
+        }
+
+        return _newestFirst
+            ? query.OrderByDescending(e => e.Id).ToList()
+            : query.OrderBy(e => e.Id).ToList();
+    }
+
+    private void ToggleLevel(AppLogLevel level)
+    {
+        if (!_enabledLevels.Add(level))
+            _enabledLevels.Remove(level);
+        _displayLimit = 400;
+    }
+
+    private void SelectAllLevels()
+    {
+        _enabledLevels.Clear();
+        _enabledLevels.Add(AppLogLevel.Critical);
+        _enabledLevels.Add(AppLogLevel.Error);
+        _enabledLevels.Add(AppLogLevel.Warning);
+        _enabledLevels.Add(AppLogLevel.Information);
+        _enabledLevels.Add(AppLogLevel.Debug);
+        _enabledLevels.Add(AppLogLevel.Trace);
+        _displayLimit = 400;
+    }
+
+    private void SelectErrorsOnly()
+    {
+        _enabledLevels.Clear();
+        _enabledLevels.Add(AppLogLevel.Critical);
+        _enabledLevels.Add(AppLogLevel.Error);
+        _displayLimit = 400;
+    }
+
+    private void SelectWarnAndError()
+    {
+        _enabledLevels.Clear();
+        _enabledLevels.Add(AppLogLevel.Critical);
+        _enabledLevels.Add(AppLogLevel.Error);
+        _enabledLevels.Add(AppLogLevel.Warning);
+        _displayLimit = 400;
+    }
+
+    private void SelectSingleLevel(AppLogLevel level)
+    {
+        _enabledLevels.Clear();
+        _enabledLevels.Add(level);
+        _displayLimit = 400;
+    }
+
+    private void SelectDebugAndTrace()
+    {
+        _enabledLevels.Clear();
+        _enabledLevels.Add(AppLogLevel.Debug);
+        _enabledLevels.Add(AppLogLevel.Trace);
+        _displayLimit = 400;
+    }
+
+    private void OnSearchInput(ChangeEventArgs e)
+    {
+        _search = e.Value?.ToString() ?? string.Empty;
+        _displayLimit = 400;
+    }
+
+    private void OnErrorTypeChanged(ChangeEventArgs e)
+    {
+        _selectedErrorType = e.Value?.ToString() ?? "All";
+        _displayLimit = 400;
+    }
+
+    private void OnExceptionClassChanged(ChangeEventArgs e)
+    {
+        _selectedExceptionClass = e.Value?.ToString() ?? "All";
+        _displayLimit = 400;
+    }
+
+    private void ResetFilters()
+    {
+        SelectAllLevels();
+        _selectedErrorType = "All";
+        _selectedExceptionClass = "All";
+        _search = string.Empty;
+        _displayLimit = 400;
+    }
+
+    private void TogglePause()
+    {
+        _paused = !_paused;
+        if (!_paused)
+        {
+            RefreshSnapshot();
+        }
+    }
+
+    private void ToggleSortOrder() => _newestFirst = !_newestFirst;
+
+    private void ToggleException(long id)
+    {
+        if (!_expandedIds.Add(id))
+            _expandedIds.Remove(id);
+    }
+
+    private void ClearLogs()
+    {
+        LogStore.Clear();
+        _expandedIds.Clear();
+        RefreshSnapshot();
+    }
+
+    private string BuildExportUrl()
+    {
+        var qs = new List<string>();
+        if (_enabledLevels.Count > 0 && _enabledLevels.Count < 6)
+        {
+            var levelList = string.Join(",", _enabledLevels.OrderBy(l => l));
+            qs.Add($"levels={Uri.EscapeDataString(levelList)}");
+        }
+        if (!string.Equals(_selectedErrorType, "All", StringComparison.OrdinalIgnoreCase))
+            qs.Add($"errorType={Uri.EscapeDataString(_selectedErrorType)}");
+        if (!string.Equals(_selectedExceptionClass, "All", StringComparison.OrdinalIgnoreCase))
+            qs.Add($"exceptionClass={Uri.EscapeDataString(_selectedExceptionClass)}");
+        if (!string.IsNullOrWhiteSpace(_search))
+            qs.Add($"search={Uri.EscapeDataString(_search.Trim())}");
+
+        return qs.Count > 0 ? $"/api/logs/export?{string.Join("&", qs)}" : "/api/logs/export";
+    }
+
+    private static string GetLevelCssClass(AppLogLevel level) => level switch
+    {
+        AppLogLevel.Critical => "lvl-crit",
+        AppLogLevel.Error => "lvl-err",
+        AppLogLevel.Warning => "lvl-warn",
+        AppLogLevel.Information => "lvl-info",
+        AppLogLevel.Debug => "lvl-dbg",
+        _ => "lvl-trc"
+    };
+
+    private static string GetLevelShortLabel(AppLogLevel level) => level switch
+    {
+        AppLogLevel.Critical => "CRIT",
+        AppLogLevel.Error => "ERR",
+        AppLogLevel.Warning => "WARN",
+        AppLogLevel.Information => "INFO",
+        AppLogLevel.Debug => "DBG",
+        _ => "TRC"
+    };
+
+    public void Dispose()
+    {
+        _disposed = true;
+        LogStore.OnLogAdded -= HandleLogAdded;
+        _refreshTimer?.Dispose();
+    }
+}
