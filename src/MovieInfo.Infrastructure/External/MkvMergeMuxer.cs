@@ -135,8 +135,11 @@ public partial class MkvMergeMuxer(
                 }
             }
 
-            // Map embedded stream indices to mkvmerge track IDs (in MKV/MP4 stream index matches mkvmerge ID; verify via mkvmerge if needed)
+            // Map embedded stream indices to mkvmerge track IDs
             var muxArgs = BuildArguments(request, tempMkvPath, coverToAttach);
+            logger.LogInformation("[MKV] Starting mkvmerge for movie #{MovieId}: '{Source}' -> '{Temp}' (keepEmbeddedSubs={KeepSubs}, externalSubs={ExtSubs}, attachCover={HasCover})",
+                request.MovieId, request.SourceMediaPath, tempMkvPath,
+                request.KeepEmbeddedSubtitleStreamIndices.Count, request.ExternalSubtitles.Count, coverToAttach is not null);
 
             statusMessage?.Report("Running mkvmerge (stream copy — zero re-encoding)...");
             progressPercent?.Report(5);
@@ -271,6 +274,7 @@ public partial class MkvMergeMuxer(
                           + (deletedSrtCount > 0 ? $" Cleaned up {deletedSrtCount} loose .srt file(s)." : "")
                           + (retainedBackup is not null ? $" Backup kept at '{Path.GetFileName(retainedBackup)}'." : "");
 
+            logger.LogInformation("[MKV] {Summary}", summary);
             statusMessage?.Report(summary);
             return new MkvMuxResult(true, finalMkvPath, summary, retainedBackup, deletedSrtCount);
         }

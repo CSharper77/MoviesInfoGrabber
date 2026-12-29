@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using MovieInfo.Core.Interfaces;
 using MovieInfo.Core.Models;
 using MovieInfo.Infrastructure.Data;
@@ -9,7 +10,8 @@ public class SubtitleSyncCoordinator(
     IDbContextFactory<MovieInfoDbContext> dbFactory,
     ISettingsService settingsService,
     IEnumerable<ISubtitleSyncEngine> engines,
-    ISubtitleEncodingConverter encodingConverter) : ISubtitleSyncCoordinator
+    ISubtitleEncodingConverter encodingConverter,
+    ILogger<SubtitleSyncCoordinator> logger) : ISubtitleSyncCoordinator
 {
     private readonly Dictionary<string, ISubtitleSyncEngine> _engineMap =
         engines.ToDictionary(e => e.EngineName, StringComparer.OrdinalIgnoreCase);
@@ -42,6 +44,8 @@ public class SubtitleSyncCoordinator(
 
         var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
         var preference = overrideEngine ?? settings.DefaultSyncEngine;
+        logger.LogInformation("[Sync] Starting subtitle sync for movie #{MovieId} track #{TrackId} ('{Srt}') using preference={Pref}",
+            movieId, subtitleTrackId, track.ExternalFilePath, preference);
 
         // Ensure UTF-8 before running sync engine
         if (settings.AutoConvertEncodingToUtf8)
@@ -103,6 +107,8 @@ public class SubtitleSyncCoordinator(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        logger.LogInformation("[Sync] Completed track #{TrackId}: Success={Success}, Engine={Engine}, Message='{Msg}'",
+            subtitleTrackId, lastResult.Success, lastResult.EngineUsed, lastResult.Message);
         return lastResult;
     }
 }

@@ -1,11 +1,12 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 using MovieInfo.Core.Interfaces;
 using MovieInfo.Core.Models;
 
 namespace MovieInfo.Infrastructure.Services;
 
-public class BackgroundJobQueue : IBackgroundJobQueue
+public class BackgroundJobQueue(ILogger<BackgroundJobQueue> logger) : IBackgroundJobQueue
 {
     private readonly Channel<BackgroundJobRequest> _channel = Channel.CreateUnbounded<BackgroundJobRequest>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
@@ -26,6 +27,9 @@ public class BackgroundJobQueue : IBackgroundJobQueue
 
         _recentJobs[request.JobId] = initial;
         TrimOldJobs();
+
+        logger.LogInformation("[JobQueue] Enqueued {JobType} job {JobId}: '{Title}' (MovieId={MovieId})",
+            request.JobType, request.JobId, request.Title, request.MovieId);
 
         await _channel.Writer.WriteAsync(request, cancellationToken);
         return request.JobId;

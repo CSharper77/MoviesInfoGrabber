@@ -46,6 +46,9 @@ public class SubtitleWorkflowService(
             movie.FileSizeBytes,
             lang);
 
+        logger.LogInformation("[Subtitles] Searching {Count} enabled provider(s) for movie #{MovieId} ('{Title}', lang={Lang}, hash={Hash}, imdb={Imdb})",
+            enabledConfigs.Count, movieId, movie.Title, lang, movie.OpenSubtitlesHash ?? "none", movie.ImdbId ?? "none");
+
         var combined = new List<SubtitleSearchResult>();
         foreach (var cfg in enabledConfigs)
         {
@@ -55,6 +58,8 @@ public class SubtitleWorkflowService(
             try
             {
                 var found = await provider.SearchAsync(cfg, query, cancellationToken);
+                logger.LogInformation("[Subtitles] Provider '{Provider}' returned {Count} candidate(s) for '{Title}' ({Lang})",
+                    cfg.DisplayName, found.Count, movie.Title, lang);
                 combined.AddRange(found);
             }
             catch (Exception ex)
@@ -136,6 +141,8 @@ public class SubtitleWorkflowService(
         }
 
         await File.WriteAllBytesAsync(destPath, finalBytes, cancellationToken);
+        logger.LogInformation("[Subtitles] Saved {Lang} subtitle from '{Provider}' to '{Path}' (detectedEncoding={Enc}, bytes={Bytes})",
+            lang, candidate.ProviderDisplayName, destPath, detectedEncoding, finalBytes.Length);
 
         var isDefault = string.Equals(lang, settings.DefaultSubtitleLanguageCode, StringComparison.OrdinalIgnoreCase) &&
                         !movie.SubtitleTracks.Any(t => t.IsDefault && t.Id != trackToUpdate?.Id);

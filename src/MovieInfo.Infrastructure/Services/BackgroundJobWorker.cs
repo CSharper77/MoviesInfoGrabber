@@ -38,6 +38,10 @@ public class BackgroundJobWorker(
 
     private async Task ExecuteSingleJobAsync(BackgroundJobRequest job, CancellationToken ct)
     {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        logger.LogInformation("[JobWorker] Starting {JobType} job {JobId}: '{Title}' (MovieId={MovieId})",
+            job.JobType, job.JobId, job.Title, job.MovieId);
+
         using var scope = scopeFactory.CreateScope();
         await ReportAsync(job, BackgroundJobStatus.Running, 2, "Starting...", ct);
 
@@ -131,6 +135,10 @@ public class BackgroundJobWorker(
                 await ReportAsync(job, BackgroundJobStatus.Failed, 100, "Invalid job payload.", ct);
                 break;
         }
+
+        sw.Stop();
+        logger.LogInformation("[JobWorker] Finished {JobType} job {JobId} in {ElapsedMs} ms",
+            job.JobType, job.JobId, sw.ElapsedMilliseconds);
     }
 
     private async Task ReportAsync(
@@ -149,6 +157,11 @@ public class BackgroundJobWorker(
             message,
             Math.Clamp(percent, 0, 100),
             DateTime.UtcNow);
+
+        if (status == BackgroundJobStatus.Failed)
+            logger.LogWarning("[Job:{JobType}] {Percent}% FAILED - {Message}", job.JobType, update.ProgressPercent, message);
+        else
+            logger.LogInformation("[Job:{JobType}] {Percent}% ({Status}) - {Message}", job.JobType, update.ProgressPercent, status, message);
 
         jobQueue.UpdateState(update);
         await notifier.NotifyAsync(update, ct);

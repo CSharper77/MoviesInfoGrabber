@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using MovieInfo.Core.Interfaces;
 using MovieInfo.Core.Models;
 using MovieInfo.Core.Utilities;
@@ -8,7 +9,8 @@ namespace MovieInfo.Infrastructure.Services;
 
 public class SettingsService(
     IDbContextFactory<MovieInfoDbContext> dbFactory,
-    AppDataPaths? dataPaths = null) : ISettingsService
+    AppDataPaths? dataPaths = null,
+    ILogger<SettingsService>? logger = null) : ISettingsService
 {
     private static readonly HashSet<string> SupportedVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -53,6 +55,8 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        logger?.LogInformation("[Settings] Saved AppSettings (TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
+            settings.TmdbEnabled, settings.DefaultSubtitleLanguageCode, settings.DefaultSyncEngine, settings.MinimumFileSizeMb);
     }
 
     public async Task<List<MediaLibraryPath>> GetLibraryPathsAsync(CancellationToken cancellationToken = default)
@@ -93,6 +97,8 @@ public class SettingsService(
             };
             db.MediaLibraryPaths.Add(entity);
             await db.SaveChangesAsync(cancellationToken);
+            logger?.LogInformation("[Settings] Added media library path #{Id}: '{Path}' (label='{Label}', recursive={Recursive})",
+                entity.Id, entity.Path, entity.Label, entity.RecursiveScan);
             return entity;
         }
         else
@@ -104,6 +110,8 @@ public class SettingsService(
             existing.RecursiveScan = path.RecursiveScan;
             existing.Enabled = path.Enabled;
             await db.SaveChangesAsync(cancellationToken);
+            logger?.LogInformation("[Settings] Updated media library path #{Id}: '{Path}' (recursive={Recursive}, enabled={Enabled})",
+                existing.Id, existing.Path, existing.RecursiveScan, existing.Enabled);
             return existing;
         }
     }
@@ -145,6 +153,8 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        logger?.LogInformation("[Settings] Deleted media library path #{Id} ('{Path}') and purged {MovieCount} movie(s) from database.",
+            id, entity.Path, moviesToRemove.Count);
         return moviesToRemove.Count;
     }
 
@@ -204,15 +214,18 @@ public class SettingsService(
         int videoCount = 0;
         var issues = new List<string>();
 
-        // Test Read + Count Video Files
+        // Test Read + Count Video Files (run off UI thread and gracefully skip inaccessible system subfolders)
         try
         {
-            videoCount = CountVideoFilesSafe(trimmed, recursive, ignoredFolders, minBytes, cancellationToken);
+            videoCount = await Task.Run(
+                () => CountVideoFilesSafe(trimmed, recursive, ignoredFolders, minBytes, cancellationToken),
+                cancellationToken);
             canRead = true;
         }
         catch (Exception ex)
         {
             issues.Add($"Read failed: {ex.Message}");
+            logger?.LogWarning(ex, "[Settings] Path read test failed for '{Path}'", trimmed);
         }
 
         // Test Write permissions via temporary probe file
@@ -226,6 +239,7 @@ public class SettingsService(
         catch (Exception ex)
         {
             issues.Add($"Write permission denied: {ex.Message}");
+            logger?.LogWarning(ex, "[Settings] Path write test failed for '{Path}'", trimmed);
             try
             {
                 if (File.Exists(probeFile)) File.Delete(probeFile);
@@ -235,6 +249,9 @@ public class SettingsService(
                 // ignore cleanup failure
             }
         }
+
+        logger?.LogInformation("[Settings] TestLibraryPath '{Path}' (recursive={Rec}): Exists=True, Read={Read}, Write={Write}, Videos={Count}",
+            trimmed, recursive, canRead, canWrite, videoCount);
 
         if (canRead && canWrite)
         {
@@ -262,7 +279,17 @@ public class SettingsService(
             ct.ThrowIfCancellationRequested();
             var current = stack.Pop();
 
-            foreach (var file in Directory.EnumerateFiles(current))
+            IEnumerable<string> files;
+            try
+            {
+                files = Directory.EnumerateFiles(current);
+            }
+            catch (UnauthorizedAccessException) when (!string.Equals(current, rootDir, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (var file in files)
             {
                 var ext = Path.GetExtension(file);
                 if (!SupportedVideoExtensions.Contains(ext))
@@ -283,7 +310,17 @@ public class SettingsService(
             if (!recursive)
                 continue;
 
-            foreach (var subDir in Directory.EnumerateDirectories(current))
+            IEnumerable<string> dirs;
+            try
+            {
+                dirs = Directory.EnumerateDirectories(current);
+            }
+            catch (UnauthorizedAccessException) when (!string.Equals(current, rootDir, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (var subDir in dirs)
             {
                 var dirName = Path.GetFileName(subDir);
                 if (ignoredFolders.Contains(dirName))
@@ -341,6 +378,7 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        logger?.LogInformation("[Settings] Saved {Count} subtitle provider configuration(s).", priority - 1);
     }
 
     public async Task<List<RequiredLanguage>> GetRequiredLanguagesAsync(CancellationToken cancellationToken = default)
@@ -378,6 +416,8 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
+        logger?.LogInformation("[Settings] Saved {Count} required subtitle language(s): {Langs}",
+            seen.Count, string.Join(", ", seen));
     }
 
     public async Task<int> ResetScannedMediaAsync(CancellationToken cancellationToken = default)
@@ -413,6 +453,7 @@ public class SettingsService(
             CleanDirectoryFiles(dataPaths.TempDirectory);
         }
 
+        logger?.LogInformation("[Settings] Reset scanned media database: removed {Count} movie(s) and cleared poster/temp caches.", count);
         return count;
     }
 

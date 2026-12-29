@@ -32,6 +32,9 @@ public class LibraryScannerService(
             .Where(p => p.Enabled)
             .ToList();
 
+        logger.LogInformation("[Scanner] Starting library scan (JobId={JobId}). Enabled paths: {Paths}",
+            jobId, string.Join(", ", libraryPaths.Select(p => p.Path)));
+
         if (libraryPaths.Count == 0)
         {
             progress?.Report((100, "No enabled media library paths configured. Add one in Settings."));
@@ -172,6 +175,10 @@ public class LibraryScannerService(
             var inspection = await mediaInspector.InspectAsync(filePath, cancellationToken);
             if (inspection.Success)
             {
+                logger.LogInformation(
+                    "[Scanner] Inspected '{File}': Video={V}, Audio={A}, EmbeddedSubs={S}, EmbeddedCover={HasCover}, Duration={Dur:0}s",
+                    fi.Name, inspection.VideoStreams.Count, inspection.AudioStreams.Count,
+                    inspection.SubtitleStreams.Count, inspection.CoverAttachment is not null, inspection.DurationSeconds ?? 0);
                 movie.DurationSeconds = inspection.DurationSeconds;
                 movie.LastError = null;
                 movie.LastInspectedAtUtc = DateTime.UtcNow;
@@ -430,7 +437,13 @@ public class LibraryScannerService(
         }
 
         if (match is null)
+        {
+            logger.LogInformation("[TMDB] No match found for '{Title}' ({Year})", movie.Title, movie.Year);
             return;
+        }
+
+        logger.LogInformation("[TMDB] Matched '{Title}' ({Year}) -> TMDB #{TmdbId}, IMDb={ImdbId}",
+            movie.Title, movie.Year, match.TmdbId, match.ImdbId ?? "n/a");
 
         movie.TmdbId = match.TmdbId;
         if (!string.IsNullOrWhiteSpace(match.ImdbId))

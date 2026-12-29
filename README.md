@@ -24,6 +24,10 @@ MovieInfo is a self-hosted **ASP.NET Core + Blazor Server** (.NET 11) web applic
 
 ## Quick Start with Docker
 
+- **Deploying on ZimaOS:** See [README-ZimaOS.md](README-ZimaOS.md) for ready-to-import ZimaOS Docker Compose YAML using `abuouday/movieinfograbber:latest`.
+
+Or build locally with Docker Compose:
+
 ```bash
 docker compose up -d --build
 ```

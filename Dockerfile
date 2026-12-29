@@ -21,7 +21,8 @@ COPY src/MovieInfo.Web/MovieInfo.Web.csproj src/MovieInfo.Web/
 RUN dotnet restore src/MovieInfo.Web/MovieInfo.Web.csproj
 
 COPY src/ src/
-RUN dotnet publish src/MovieInfo.Web/MovieInfo.Web.csproj -c Release -o /app/publish --no-restore
+RUN dotnet publish src/MovieInfo.Web/MovieInfo.Web.csproj -c Release -o /app/publish --no-restore \
+    && test -f /app/publish/wwwroot/_framework/blazor.web.js
 
 # =============================================================================
 # Stage 3: Runtime image with ffmpeg, mkvtoolnix, alass, and ffsubsync

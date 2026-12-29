@@ -1,19 +1,32 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.AspNetCore.Components.Server.Circuits;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using MovieInfo.Core.Interfaces;
 using MovieInfo.Core.Models;
 using MovieInfo.Core.Utilities;
 using MovieInfo.Infrastructure;
 using MovieInfo.Infrastructure.Data;
+using MovieInfo.Infrastructure.External;
 using MovieInfo.Infrastructure.Services;
 using MovieInfo.Web.Components;
 using MovieInfo.Web.Hubs;
 using MovieInfo.Web.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Clean timestamped console logs ideal for `docker logs -f`
+builder.Logging.ClearProviders();
+builder.Logging.AddSimpleConsole(options =>
+{
+    options.TimestampFormat = "[yyyy-MM-dd HH:mm:ss] ";
+    options.SingleLine = true;
+    options.IncludeScopes = false;
+});
 
 var dataPaths = new AppDataPaths(builder.Configuration);
 var keysDir = Path.Combine(dataPaths.DataDirectory, "keys");
@@ -23,27 +36,124 @@ builder.Services.AddDataProtection()
     .SetApplicationName("MovieInfo")
     .PersistKeysToFileSystem(new DirectoryInfo(keysDir));
 
-builder.Services.AddRazorComponents()
-    .AddInteractiveServerComponents();
+// Support reverse proxies (ZimaOS, Nginx, Traefik, Caddy) for WebSockets & SignalR
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor |
+                               ForwardedHeaders.XForwardedProto |
+                               ForwardedHeaders.XForwardedHost;
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+});
 
-builder.Services.AddSignalR();
+builder.Services.AddRazorComponents()
+    .AddInteractiveServerComponents(options =>
+    {
+        options.DetailedErrors = true;
+        options.DisconnectedCircuitRetentionPeriod = TimeSpan.FromMinutes(5);
+    });
+
+builder.Services.AddScoped<CircuitHandler, LoggingCircuitHandler>();
+
+builder.Services.AddSignalR(options =>
+{
+    options.EnableDetailedErrors = true;
+    options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+    options.ClientTimeoutInterval = TimeSpan.FromSeconds(60);
+});
+
 builder.Services.AddSingleton<IJobProgressNotifier, SignalRJobProgressNotifier>();
 builder.Services.AddMovieInfoInfrastructure(builder.Configuration);
 builder.Services.AddScoped<MovieQueryService>();
 
 var app = builder.Build();
 
+var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MovieInfo.Startup");
+startupLogger.LogInformation(
+    "Starting MovieInfo | OS={OS} | Runtime={Runtime} | Env={Env} | DataDir={DataDir} | KeysDir={KeysDir}",
+    RuntimeInformation.OSDescription,
+    RuntimeInformation.FrameworkDescription,
+    app.Environment.EnvironmentName,
+    dataPaths.DataDirectory,
+    keysDir);
+
 // Ensure SQLite database is created and seeded before serving requests
 using (var scope = app.Services.CreateScope())
 {
     var initializer = scope.ServiceProvider.GetRequiredService<DatabaseInitializer>();
     await initializer.InitializeAsync();
+
+    // Log external CLI tool availability on startup so Docker/host setup is immediately visible in logs
+    var settingsSvc = scope.ServiceProvider.GetRequiredService<ISettingsService>();
+    var appSettings = await settingsSvc.GetAppSettingsAsync();
+    var toolChecks = new (string Name, string Configured, string Arg)[]
+    {
+        ("ffmpeg", appSettings.FfmpegPath, "-version"),
+        ("ffprobe", appSettings.FfprobePath, "-version"),
+        ("mkvmerge", appSettings.MkvMergePath, "--version"),
+        ("alass", appSettings.AlassPath, "--version"),
+        ("ffsubsync", appSettings.FfsubsyncPath, "--version")
+    };
+
+    foreach (var (name, configured, arg) in toolChecks)
+    {
+        var resolved = ToolPathResolver.Resolve(configured);
+        var available = await ProcessRunner.IsExecutableAvailableAsync(resolved, arg);
+        startupLogger.LogInformation(
+            "[CLI Check] {Tool}: {Status} (configured='{Configured}', resolved='{Resolved}')",
+            name, available ? "FOUND" : "MISSING", configured, resolved);
+    }
 }
+
+app.UseForwardedHeaders();
 
 if (!app.Environment.IsDevelopment())
 {
     app.UseExceptionHandler("/Error", createScopeForErrors: true);
 }
+
+// Request logging for API, Blazor SignalR, and page navigations
+var httpLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MovieInfo.Http");
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path.Value ?? "/";
+    var isStaticAsset = path.StartsWith("/css/", StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith("/js/", StringComparison.OrdinalIgnoreCase) ||
+                        path.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) ||
+                        path.EndsWith(".map", StringComparison.OrdinalIgnoreCase);
+
+    if (isStaticAsset || path == "/api/health")
+    {
+        await next();
+        return;
+    }
+
+    var sw = Stopwatch.StartNew();
+    try
+    {
+        await next();
+        sw.Stop();
+        httpLogger.LogInformation(
+            "[HTTP] {Method} {Path}{Query} -> {StatusCode} ({ElapsedMs} ms)",
+            context.Request.Method,
+            path,
+            context.Request.QueryString.Value,
+            context.Response.StatusCode,
+            sw.ElapsedMilliseconds);
+    }
+    catch (Exception ex)
+    {
+        sw.Stop();
+        httpLogger.LogError(
+            ex,
+            "[HTTP] {Method} {Path}{Query} -> EXCEPTION after {ElapsedMs} ms",
+            context.Request.Method,
+            path,
+            context.Request.QueryString.Value,
+            sw.ElapsedMilliseconds);
+        throw;
+    }
+});
 
 app.UseStaticFiles();
 app.UseAntiforgery();
@@ -85,9 +195,11 @@ app.MapGet("/api/subtitles/{subtitleId:int}/vtt", async (
     IMediaInspector mediaInspector,
     ISubtitleEncodingConverter encodingConverter,
     AppDataPaths paths,
+    ILoggerFactory loggerFactory,
     HttpContext httpContext,
     CancellationToken ct) =>
 {
+    var log = loggerFactory.CreateLogger("MovieInfo.SubtitlesApi");
     await using var db = await dbFactory.CreateDbContextAsync(ct);
     var track = await db.MovieSubtitleTracks.AsNoTracking().FirstOrDefaultAsync(s => s.Id == subtitleId, ct);
     if (track is null)
@@ -113,18 +225,22 @@ app.MapGet("/api/subtitles/{subtitleId:int}/vtt", async (
         }
         else
         {
+            log.LogInformation("Extracting embedded subtitle stream #{Stream} from '{File}' to VTT cache...", track.StreamIndex.Value, movie.FileName);
             var extractedVtt = await mediaInspector.ExtractSubtitleAsVttAsync(movie.FilePath, track.StreamIndex.Value, ct);
             if (string.IsNullOrWhiteSpace(extractedVtt))
+            {
+                log.LogWarning("Failed to extract embedded subtitle stream #{Stream} from '{File}'", track.StreamIndex.Value, movie.FileName);
                 return Results.NotFound("Could not extract embedded text subtitle track.");
+            }
 
             rawSubtitleText = extractedVtt;
             try
             {
                 await File.WriteAllTextAsync(cacheFile, rawSubtitleText, new UTF8Encoding(false), ct);
             }
-            catch
+            catch (Exception ex)
             {
-                // non-fatal cache write failure
+                log.LogDebug(ex, "Could not write VTT cache file '{CacheFile}'", cacheFile);
             }
         }
     }
@@ -150,13 +266,16 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
     IDbContextFactory<MovieInfoDbContext> dbFactory,
     ISettingsService settingsService,
     IMediaStreamRegistry streamRegistry,
+    ILoggerFactory loggerFactory,
     HttpContext httpContext,
     CancellationToken ct) =>
 {
+    var log = loggerFactory.CreateLogger("MovieInfo.MediaStream");
     await using var db = await dbFactory.CreateDbContextAsync(ct);
     var movie = await db.Movies.AsNoTracking().FirstOrDefaultAsync(m => m.Id == movieId, ct);
     if (movie is null || !File.Exists(movie.FilePath))
     {
+        log.LogWarning("Stream requested for missing movie #{MovieId}", movieId);
         httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
         return;
     }
@@ -170,6 +289,7 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
         string.Equals(movie.Container, "mp4", StringComparison.OrdinalIgnoreCase) &&
         string.Equals(movie.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase))
     {
+        log.LogInformation("Direct-streaming MP4 movie #{MovieId} ('{File}')", movieId, movie.FileName);
         using var reg = streamRegistry.Register(movieId, linkedCts);
         var fileResult = Results.File(movie.FilePath, "video/mp4", enableRangeProcessing: true);
         await fileResult.ExecuteAsync(httpContext);
@@ -178,9 +298,13 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
 
     // Lightweight on-the-fly fragmented MP4 preview via ffmpeg for MKV/AVI/HEVC or seeked dialogue jumps
     var settings = await settingsService.GetAppSettingsAsync(streamToken);
+    var resolvedFfmpeg = ToolPathResolver.Resolve(settings.FfmpegPath);
+    log.LogInformation("Starting ffmpeg preview stream for movie #{MovieId} ('{File}') at {StartSec}s using '{Ffmpeg}'",
+        movieId, movie.FileName, startSeconds, resolvedFfmpeg);
+
     var psi = new ProcessStartInfo
     {
-        FileName = MovieInfo.Infrastructure.External.ToolPathResolver.Resolve(settings.FfmpegPath),
+        FileName = resolvedFfmpeg,
         UseShellExecute = false,
         RedirectStandardOutput = true,
         RedirectStandardError = true,
@@ -228,12 +352,14 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
     {
         if (!process.Start())
         {
+            log.LogError("Failed to start ffmpeg preview process for movie #{MovieId}", movieId);
             httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
             return;
         }
     }
-    catch
+    catch (Exception ex)
     {
+        log.LogError(ex, "Could not start ffmpeg ('{Ffmpeg}') for preview stream", resolvedFfmpeg);
         httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
         await httpContext.Response.WriteAsync("ffmpeg is not available for browser preview transcoding.", ct);
         return;
@@ -253,11 +379,11 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
     }
     catch (OperationCanceledException)
     {
-        // Browser stopped, seeked, or MKV compilation released the preview stream
+        log.LogDebug("Preview stream stopped/seeked for movie #{MovieId}", movieId);
     }
     catch (IOException)
     {
-        // Client disconnected or process killed
+        log.LogDebug("Preview stream client disconnected for movie #{MovieId}", movieId);
     }
     finally
     {
@@ -273,10 +399,17 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
         {
             // ignore
         }
-        try { await stderrTask; } catch { }
+        try
+        {
+            var err = await stderrTask;
+            if (!string.IsNullOrWhiteSpace(err))
+                log.LogWarning("ffmpeg preview stderr (movie #{MovieId}): {Stderr}", movieId, err.Trim());
+        }
+        catch { }
     }
 });
 
+app.MapStaticAssets();
 app.MapHub<JobProgressHub>("/hubs/jobs");
 
 app.MapRazorComponents<App>()

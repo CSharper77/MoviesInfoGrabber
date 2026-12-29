@@ -2,6 +2,7 @@
 @inject ISettingsService SettingsService
 @inject ITmdbClient TmdbClient
 @inject IEnumerable<ISubtitleProvider> SubtitleProviders
+@inject ILogger<Settings> Logger
 
 <PageTitle>Settings — MovieInfo</PageTitle>
 
@@ -55,8 +56,8 @@
                                    @onchange="async e => { lib.Enabled = (bool)(e.Value ?? true); await UpdateLibraryPathAsync(lib); }" />
                         </td>
                         <td style="text-align:right; white-space:nowrap;">
-                            <button class="btn btn-secondary btn-sm" @onclick="() => TestExistingPathAsync(lib)">Test Path</button>
-                            <button class="btn btn-danger btn-sm" @onclick="() => DeleteLibraryPathAsync(lib.Id)">Remove</button>
+                            <button type="button" class="btn btn-secondary btn-sm" disabled="@_testingPath" @onclick="() => TestExistingPathAsync(lib)">Test Path</button>
+                            <button type="button" class="btn btn-danger btn-sm" @onclick="() => DeleteLibraryPathAsync(lib.Id)">Remove</button>
                         </td>
                     </tr>
                 }
@@ -67,18 +68,22 @@
     <div style="display:grid; grid-template-columns: 180px 1fr auto auto auto; gap:0.65rem; align-items:end; margin-bottom:0.75rem;">
         <div class="form-field" style="margin:0;">
             <label>Label</label>
-            <input class="input" placeholder="Movies" @bind="_newPathLabel" />
+            <input class="input" placeholder="Movies" @bind="_newPathLabel" @bind:event="oninput" />
         </div>
         <div class="form-field" style="margin:0;">
             <label>Root Folder Path</label>
-            <input class="input" placeholder="/movies or E:\Movies" @bind="_newPathFolder" />
+            <input class="input" placeholder="/movies or E:\Movies" @bind="_newPathFolder" @bind:event="oninput" />
         </div>
         <label class="checkbox-row" style="padding-bottom: 0.45rem;">
             <input type="checkbox" @bind="_newPathRecursive" />
             <span>Recursive</span>
         </label>
-        <button class="btn btn-secondary" @onclick="TestNewPathAsync">Test Path</button>
-        <button class="btn btn-primary" @onclick="AddLibraryPathAsync">Add Path</button>
+        <button type="button" class="btn btn-secondary" disabled="@_testingPath" @onclick="TestNewPathAsync">
+            @(_testingPath ? "Testing..." : "Test Path")
+        </button>
+        <button type="button" class="btn btn-primary" disabled="@_addingPath" @onclick="AddLibraryPathAsync">
+            @(_addingPath ? "Adding..." : "Add Path")
+        </button>
     </div>
 
     @if (_pathTestResult is not null)
@@ -393,6 +398,8 @@
     private readonly Dictionary<string, ProviderTestResult> _providerTestResults = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _saving;
+    private bool _testingPath;
+    private bool _addingPath;
     private bool _testingTmdb;
     private bool _checkingTools;
     private bool _confirmResetDb;
@@ -404,21 +411,34 @@
 
     protected override async Task OnInitializedAsync()
     {
+        Logger.LogInformation("[UI:Settings] Loading Settings page...");
         await LoadAllAsync();
     }
 
     private async Task LoadAllAsync()
     {
-        _settings = await SettingsService.GetAppSettingsAsync();
-        _libraryPaths = await SettingsService.GetLibraryPathsAsync();
-        _providers = await SettingsService.GetSubtitleProvidersAsync();
-        _requiredLanguages = await SettingsService.GetRequiredLanguagesAsync();
+        try
+        {
+            _settings = await SettingsService.GetAppSettingsAsync();
+            _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+            _providers = await SettingsService.GetSubtitleProvidersAsync();
+            _requiredLanguages = await SettingsService.GetRequiredLanguagesAsync();
+            Logger.LogInformation("[UI:Settings] Loaded {PathCount} library path(s), {ProviderCount} provider(s), {LangCount} language(s).",
+                _libraryPaths.Count, _providers.Count, _requiredLanguages.Count);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] Failed to load settings from SQLite");
+            _globalBanner = $"Failed to load settings: {ex.Message}";
+            _globalBannerError = true;
+        }
     }
 
     private async Task SaveAllSettingsAsync()
     {
         _saving = true;
         _globalBanner = null;
+        Logger.LogInformation("[UI:Settings] Save All Settings clicked.");
         try
         {
             for (var i = 0; i < _providers.Count; i++)
@@ -433,9 +453,11 @@
 
             _globalBanner = "Settings saved to SQLite successfully.";
             _globalBannerError = false;
+            Logger.LogInformation("[UI:Settings] All settings saved successfully.");
         }
         catch (Exception ex)
         {
+            Logger.LogError(ex, "[UI:Settings] Failed to save settings");
             _globalBanner = $"Failed to save settings: {ex.Message}";
             _globalBannerError = true;
         }
@@ -447,22 +469,55 @@
 
     private async Task TestNewPathAsync()
     {
-        await SettingsService.SaveAppSettingsAsync(_settings);
-        _pathTestResult = await SettingsService.TestLibraryPathAsync(_newPathFolder, _newPathRecursive);
+        _testingPath = true;
+        _globalBanner = null;
+        Logger.LogInformation("[UI:Settings] Test Path clicked for new folder '{Path}' (recursive={Recursive})", _newPathFolder, _newPathRecursive);
+        try
+        {
+            await SettingsService.SaveAppSettingsAsync(_settings);
+            _pathTestResult = await SettingsService.TestLibraryPathAsync(_newPathFolder, _newPathRecursive);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] TestNewPathAsync failed for '{Path}'", _newPathFolder);
+            _pathTestResult = new PathTestResult(false, false, false, 0, $"Error testing path: {ex.Message}");
+        }
+        finally
+        {
+            _testingPath = false;
+        }
     }
 
     private async Task TestExistingPathAsync(MediaLibraryPath lib)
     {
-        await SettingsService.SaveAppSettingsAsync(_settings);
-        _pathTestResult = await SettingsService.TestLibraryPathAsync(lib.Path, lib.RecursiveScan);
+        _testingPath = true;
+        _globalBanner = null;
+        Logger.LogInformation("[UI:Settings] Test Path clicked for existing path #{Id} '{Path}'", lib.Id, lib.Path);
+        try
+        {
+            await SettingsService.SaveAppSettingsAsync(_settings);
+            _pathTestResult = await SettingsService.TestLibraryPathAsync(lib.Path, lib.RecursiveScan);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] TestExistingPathAsync failed for '{Path}'", lib.Path);
+            _pathTestResult = new PathTestResult(false, false, false, 0, $"Error testing path: {ex.Message}");
+        }
+        finally
+        {
+            _testingPath = false;
+        }
     }
 
     private async Task AddLibraryPathAsync()
     {
+        _addingPath = true;
         _globalBanner = null;
+        Logger.LogInformation("[UI:Settings] Add Path clicked: label='{Label}', path='{Path}', recursive={Recursive}",
+            _newPathLabel, _newPathFolder, _newPathRecursive);
         try
         {
-            await SettingsService.AddOrUpdateLibraryPathAsync(new MediaLibraryPath
+            var added = await SettingsService.AddOrUpdateLibraryPathAsync(new MediaLibraryPath
             {
                 Label = _newPathLabel,
                 Path = _newPathFolder,
@@ -471,39 +526,73 @@
             });
             _newPathFolder = string.Empty;
             _libraryPaths = await SettingsService.GetLibraryPathsAsync();
-            _globalBanner = "Library path added.";
+            _globalBanner = $"Library path '{added.Path}' added.";
             _globalBannerError = false;
         }
         catch (Exception ex)
         {
+            Logger.LogWarning(ex, "[UI:Settings] AddLibraryPathAsync failed for '{Path}'", _newPathFolder);
             _globalBanner = ex.Message;
             _globalBannerError = true;
+        }
+        finally
+        {
+            _addingPath = false;
         }
     }
 
     private async Task UpdateLibraryPathAsync(MediaLibraryPath lib)
     {
-        await SettingsService.AddOrUpdateLibraryPathAsync(lib);
-        _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+        try
+        {
+            Logger.LogInformation("[UI:Settings] Updating path #{Id} '{Path}' (recursive={Rec}, enabled={En})",
+                lib.Id, lib.Path, lib.RecursiveScan, lib.Enabled);
+            await SettingsService.AddOrUpdateLibraryPathAsync(lib);
+            _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] UpdateLibraryPathAsync failed for #{Id}", lib.Id);
+            _globalBanner = $"Failed to update path: {ex.Message}";
+            _globalBannerError = true;
+        }
     }
 
     private async Task DeleteLibraryPathAsync(int id)
     {
-        var removedMovies = await SettingsService.DeleteLibraryPathAsync(id);
-        _libraryPaths = await SettingsService.GetLibraryPathsAsync();
-        _globalBanner = removedMovies > 0
-            ? $"Library path removed and {removedMovies} movie{(removedMovies == 1 ? "" : "s")} deleted from the database."
-            : "Library path removed.";
-        _globalBannerError = false;
+        try
+        {
+            Logger.LogInformation("[UI:Settings] Remove library path #{Id} clicked.", id);
+            var removedMovies = await SettingsService.DeleteLibraryPathAsync(id);
+            _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+            _globalBanner = removedMovies > 0
+                ? $"Library path removed and {removedMovies} movie{(removedMovies == 1 ? "" : "s")} deleted from the database."
+                : "Library path removed.";
+            _globalBannerError = false;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] DeleteLibraryPathAsync failed for #{Id}", id);
+            _globalBanner = $"Failed to remove path: {ex.Message}";
+            _globalBannerError = true;
+        }
     }
 
     private async Task TestTmdbAsync()
     {
         _testingTmdb = true;
         _tmdbTestResult = null;
+        Logger.LogInformation("[UI:Settings] Testing TMDB API connection...");
         try
         {
             _tmdbTestResult = await TmdbClient.TestConnectionAsync(_settings.TmdbReadAccessToken);
+            Logger.LogInformation("[UI:Settings] TMDB test result: Success={Success} Message='{Msg}'",
+                _tmdbTestResult.Success, _tmdbTestResult.Message);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] TMDB test threw exception");
+            _tmdbTestResult = new ProviderTestResult(false, $"Error: {ex.Message}");
         }
         finally
         {
@@ -514,6 +603,7 @@
     private async Task TestProviderAsync(SubtitleProviderConfig config)
     {
         _testingProviderKey = config.ProviderKey;
+        Logger.LogInformation("[UI:Settings] Testing subtitle provider '{Provider}'...", config.DisplayName);
         try
         {
             var provider = SubtitleProviders.FirstOrDefault(p =>
@@ -524,7 +614,15 @@
                 return;
             }
 
-            _providerTestResults[config.ProviderKey] = await provider.TestConnectionAsync(config);
+            var res = await provider.TestConnectionAsync(config);
+            _providerTestResults[config.ProviderKey] = res;
+            Logger.LogInformation("[UI:Settings] Provider '{Provider}' test result: Success={Success} Message='{Msg}'",
+                config.DisplayName, res.Success, res.Message);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] Provider '{Provider}' test threw exception", config.DisplayName);
+            _providerTestResults[config.ProviderKey] = new ProviderTestResult(false, $"Error: {ex.Message}");
         }
         finally
         {

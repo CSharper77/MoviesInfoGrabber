@@ -1,10 +1,11 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using Microsoft.Extensions.Logging;
 using MovieInfo.Core.Interfaces;
 
 namespace MovieInfo.Infrastructure.Services;
 
-public class MediaStreamRegistry : IMediaStreamRegistry
+public class MediaStreamRegistry(ILogger<MediaStreamRegistry> logger) : IMediaStreamRegistry
 {
     private sealed record ActiveStream(Guid Id, CancellationTokenSource Cts, Process? Process);
 
@@ -29,6 +30,8 @@ public class MediaStreamRegistry : IMediaStreamRegistry
     {
         if (!_active.TryRemove(movieId, out var bag) || bag.IsEmpty)
             return;
+
+        logger.LogInformation("[Streams] Releasing {Count} active preview stream(s) for movie #{MovieId}", bag.Count, movieId);
 
         var processesToWait = new List<Process>();
 
