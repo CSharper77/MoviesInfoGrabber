@@ -341,6 +341,42 @@
     </div>
 </section>
 
+<!-- 5. Database Maintenance -->
+<section class="panel" style="border-color: rgba(239, 68, 68, 0.35);">
+    <div class="panel-header">
+        <h2>5. Database Maintenance</h2>
+    </div>
+
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;">
+        <div>
+            <strong>Reset Scanned Media &amp; Cached Data</strong>
+            <div class="form-hint" style="margin-top:0.2rem;">
+                Clears all scanned movies, inspected track info, cached posters, and temp subtitle previews from SQLite so you can start fresh.
+                Your settings, library paths, API keys, and actual video/subtitle files on disk are <strong>not</strong> deleted.
+            </div>
+        </div>
+
+        @if (!_confirmResetDb)
+        {
+            <button class="btn btn-danger" disabled="@_resettingDb" @onclick="() => _confirmResetDb = true">
+                Reset Scanned Media
+            </button>
+        }
+        else
+        {
+            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                <span style="color:#fca5a5; font-size:0.84rem; font-weight:600;">Confirm wipe of scanned media?</span>
+                <button class="btn btn-danger btn-sm" disabled="@_resettingDb" @onclick="ResetScannedMediaAsync">
+                    @(_resettingDb ? "Resetting..." : "Yes, Reset Media DB")
+                </button>
+                <button class="btn btn-secondary btn-sm" disabled="@_resettingDb" @onclick="() => _confirmResetDb = false">
+                    Cancel
+                </button>
+            </div>
+        }
+    </div>
+</section>
+
 @code {
     private AppSettings _settings = new();
     private List<MediaLibraryPath> _libraryPaths = [];
@@ -359,6 +395,8 @@
     private bool _saving;
     private bool _testingTmdb;
     private bool _checkingTools;
+    private bool _confirmResetDb;
+    private bool _resettingDb;
     private string? _testingProviderKey;
     private string? _globalBanner;
     private bool _globalBannerError;
@@ -451,8 +489,12 @@
 
     private async Task DeleteLibraryPathAsync(int id)
     {
-        await SettingsService.DeleteLibraryPathAsync(id);
+        var removedMovies = await SettingsService.DeleteLibraryPathAsync(id);
         _libraryPaths = await SettingsService.GetLibraryPathsAsync();
+        _globalBanner = removedMovies > 0
+            ? $"Library path removed and {removedMovies} movie{(removedMovies == 1 ? "" : "s")} deleted from the database."
+            : "Library path removed.";
+        _globalBannerError = false;
     }
 
     private async Task TestTmdbAsync()
@@ -545,6 +587,28 @@
         finally
         {
             _checkingTools = false;
+        }
+    }
+
+    private async Task ResetScannedMediaAsync()
+    {
+        _resettingDb = true;
+        _globalBanner = null;
+        try
+        {
+            var removedCount = await SettingsService.ResetScannedMediaAsync();
+            _confirmResetDb = false;
+            _globalBanner = $"Reset complete: removed {removedCount} scanned movie{(removedCount == 1 ? "" : "s")} and cleared cached posters/previews. Your settings and API keys were preserved.";
+            _globalBannerError = false;
+        }
+        catch (Exception ex)
+        {
+            _globalBanner = $"Failed to reset scanned media: {ex.Message}";
+            _globalBannerError = true;
+        }
+        finally
+        {
+            _resettingDb = false;
         }
     }
 }

@@ -113,7 +113,7 @@ public interface ISettingsService
 
     Task<List<MediaLibraryPath>> GetLibraryPathsAsync(CancellationToken cancellationToken = default);
     Task<MediaLibraryPath> AddOrUpdateLibraryPathAsync(MediaLibraryPath path, CancellationToken cancellationToken = default);
-    Task DeleteLibraryPathAsync(int id, CancellationToken cancellationToken = default);
+    Task<int> DeleteLibraryPathAsync(int id, CancellationToken cancellationToken = default);
     Task<PathTestResult> TestLibraryPathAsync(string folderPath, bool recursive, CancellationToken cancellationToken = default);
 
     Task<List<SubtitleProviderConfig>> GetSubtitleProvidersAsync(CancellationToken cancellationToken = default);
@@ -121,6 +121,8 @@ public interface ISettingsService
 
     Task<List<RequiredLanguage>> GetRequiredLanguagesAsync(CancellationToken cancellationToken = default);
     Task SaveRequiredLanguagesAsync(IEnumerable<RequiredLanguage> languages, CancellationToken cancellationToken = default);
+
+    Task<int> ResetScannedMediaAsync(CancellationToken cancellationToken = default);
 }
 
 public interface ILibraryScanner

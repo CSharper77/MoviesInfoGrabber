@@ -34,6 +34,32 @@ public class SubtitleAndEncodingTests
     }
 
     [Fact]
+    public void SrtToVtt_HandlesFfmpegShortVttTimestampsAndDropsPastCuesOnSeek()
+    {
+        var ffmpegVtt = """
+                        WEBVTT
+
+                        01:10.000 --> 01:14.000
+                        Early line before seek
+
+                        29:59.000 --> 30:02.500
+                        Straddling line
+
+                        30:05.000 --> 30:08.250
+                        Line after seek
+                        """;
+
+        // Seek to 30:00 (1800 seconds -> -1800000 ms shift)
+        var shifted = SrtToVttConverter.ConvertToVtt(ffmpegVtt, offsetMilliseconds: -1_800_000);
+
+        Assert.DoesNotContain("Early line before seek", shifted);
+        Assert.Contains("00:00:00.000 --> 00:00:02.500", shifted);
+        Assert.Contains("Straddling line", shifted);
+        Assert.Contains("00:00:05.000 --> 00:00:08.250", shifted);
+        Assert.Contains("Line after seek", shifted);
+    }
+
+    [Fact]
     public void SubtitleEncodingService_ConvertsWindows1256ArabicToUtf8()
     {
         var arabicText = "1\r\n00:00:01,000 --> 00:00:03,000\r\nمرحبا بكم في هذا الفيلم\r\n";

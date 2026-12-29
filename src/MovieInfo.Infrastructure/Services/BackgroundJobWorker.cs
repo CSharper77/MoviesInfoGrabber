@@ -46,8 +46,8 @@ public class BackgroundJobWorker(
             case BackgroundJobType.LibraryScan:
             {
                 var scanner = scope.ServiceProvider.GetRequiredService<ILibraryScanner>();
-                var progress = new Progress<(int Percent, string Message)>(p =>
-                    _ = ReportAsync(job, BackgroundJobStatus.Running, p.Percent, p.Message, ct));
+                var progress = new InlineProgress<(int Percent, string Message)>(p =>
+                    ReportAsync(job, BackgroundJobStatus.Running, p.Percent, p.Message, ct).GetAwaiter().GetResult());
                 await scanner.ScanAllLibrariesAsync(job.JobId, progress, ct);
                 await ReportAsync(job, BackgroundJobStatus.Completed, 100, "Library scan finished.", ct);
                 break;
@@ -152,5 +152,10 @@ public class BackgroundJobWorker(
 
         jobQueue.UpdateState(update);
         await notifier.NotifyAsync(update, ct);
+    }
+
+    private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
     }
 }

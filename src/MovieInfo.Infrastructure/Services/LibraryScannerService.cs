@@ -78,12 +78,14 @@ public class LibraryScannerService(
             cancellationToken.ThrowIfCancellationRequested();
             var filePath = uniqueFiles[i];
             var fileName = Path.GetFileName(filePath);
-            var percent = (int)Math.Round(((i + 1) / (double)uniqueFiles.Count) * 95.0);
-            progress?.Report((percent, $"Scanning ({i + 1}/{uniqueFiles.Count}): {fileName}"));
+            var startPct = (int)Math.Round((i / (double)uniqueFiles.Count) * 95.0);
+            progress?.Report((Math.Max(2, startPct), $"Scanning ({i + 1}/{uniqueFiles.Count}): {fileName}"));
 
             try
             {
-                await UpsertAndInspectFileAsync(filePath, settings, fetchTmdbIfMissing: true, cancellationToken);
+                var scanned = await UpsertAndInspectFileAsync(filePath, settings, fetchTmdbIfMissing: true, cancellationToken);
+                var donePct = (int)Math.Round(((i + 1) / (double)uniqueFiles.Count) * 95.0);
+                progress?.Report((donePct, $"Indexed ({i + 1}/{uniqueFiles.Count}): {scanned.Title}"));
             }
             catch (Exception ex)
             {

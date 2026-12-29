@@ -6,7 +6,9 @@ using MovieInfo.Infrastructure.Data;
 
 namespace MovieInfo.Infrastructure.Services;
 
-public class SettingsService(IDbContextFactory<MovieInfoDbContext> dbFactory) : ISettingsService
+public class SettingsService(
+    IDbContextFactory<MovieInfoDbContext> dbFactory,
+    AppDataPaths? dataPaths = null) : ISettingsService
 {
     private static readonly HashSet<string> SupportedVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -106,14 +108,81 @@ public class SettingsService(IDbContextFactory<MovieInfoDbContext> dbFactory) : 
         }
     }
 
-    public async Task DeleteLibraryPathAsync(int id, CancellationToken cancellationToken = default)
+    public async Task<int> DeleteLibraryPathAsync(int id, CancellationToken cancellationToken = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
         var entity = await db.MediaLibraryPaths.FirstOrDefaultAsync(x => x.Id == id, cancellationToken);
-        if (entity is not null)
+        if (entity is null)
+            return 0;
+
+        var removedRoot = NormalizeDirectoryPrefix(entity.Path);
+        db.MediaLibraryPaths.Remove(entity);
+
+        // Keep movies that are still covered by another remaining library path
+        var remainingRoots = (await db.MediaLibraryPaths
+                .AsNoTracking()
+                .Where(p => p.Id != id)
+                .Select(p => p.Path)
+                .ToListAsync(cancellationToken))
+            .Select(NormalizeDirectoryPrefix)
+            .ToList();
+
+        var allMovies = await db.Movies.ToListAsync(cancellationToken);
+        var moviesToRemove = allMovies
+            .Where(m => IsPathUnderRoot(m.FilePath, removedRoot) &&
+                        !remainingRoots.Any(other => IsPathUnderRoot(m.FilePath, other)))
+            .ToList();
+
+        foreach (var movie in moviesToRemove)
         {
-            db.MediaLibraryPaths.Remove(entity);
-            await db.SaveChangesAsync(cancellationToken);
+            TryDeleteCachedFile(movie.EmbeddedPosterCachePath);
+            TryDeleteCachedFile(movie.TmdbPosterCachePath);
+        }
+
+        if (moviesToRemove.Count > 0)
+        {
+            db.Movies.RemoveRange(moviesToRemove);
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+        return moviesToRemove.Count;
+    }
+
+    private static string NormalizeDirectoryPrefix(string path)
+    {
+        var full = Path.GetFullPath(path.Trim());
+        return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+    }
+
+    private static bool IsPathUnderRoot(string filePath, string normalizedRootWithTrailingSep)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        try
+        {
+            var fullFile = Path.GetFullPath(filePath);
+            return fullFile.StartsWith(normalizedRootWithTrailingSep, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return filePath.StartsWith(normalizedRootWithTrailingSep, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void TryDeleteCachedFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
+            // ignore non-fatal cache cleanup errors
         }
     }
 
@@ -309,5 +378,52 @@ public class SettingsService(IDbContextFactory<MovieInfoDbContext> dbFactory) : 
         }
 
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task<int> ResetScannedMediaAsync(CancellationToken cancellationToken = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(cancellationToken);
+
+        var movies = await db.Movies.ToListAsync(cancellationToken);
+        var count = movies.Count;
+
+        foreach (var movie in movies)
+        {
+            TryDeleteCachedFile(movie.EmbeddedPosterCachePath);
+            TryDeleteCachedFile(movie.TmdbPosterCachePath);
+        }
+
+        if (count > 0)
+        {
+            db.Movies.RemoveRange(movies);
+        }
+
+        var jobs = await db.BackgroundJobs.ToListAsync(cancellationToken);
+        if (jobs.Count > 0)
+        {
+            db.BackgroundJobs.RemoveRange(jobs);
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+
+        // Also clean any leftover cached posters or temporary extracted VTT files
+        if (dataPaths is not null)
+        {
+            CleanDirectoryFiles(dataPaths.PostersDirectory);
+            CleanDirectoryFiles(dataPaths.TempDirectory);
+        }
+
+        return count;
+    }
+
+    private static void CleanDirectoryFiles(string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+            return;
+
+        foreach (var file in Directory.EnumerateFiles(directoryPath))
+        {
+            TryDeleteCachedFile(file);
+        }
     }
 }

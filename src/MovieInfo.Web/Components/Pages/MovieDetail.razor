@@ -473,39 +473,39 @@ else
                     }
                 </select>
             </div>
-
-            <!-- Quick dialogue scene jumps (shifts both ffmpeg preview stream & VTT track cleanly!) -->
-            <div style="display:flex; align-items:center; gap:0.35rem; flex-wrap:wrap;">
-                <span style="font-size:0.78rem; color:var(--text-muted);">Jump Scene:</span>
-                @foreach (var mins in new[] { 0, 5, 15, 30, 45, 60 })
-                {
-                    var sec = mins * 60;
-                    if (_movie.DurationSeconds is null || sec < _movie.DurationSeconds.Value)
-                    {
-                        <button class="btn @(_previewStartSeconds == sec ? "btn-primary" : "btn-secondary") btn-sm"
-                                @onclick="() => JumpPreviewToSecondsAsync(sec)">
-                            @(mins)m
-                        </button>
-                    }
-                }
-                <input class="input" style="width:76px; padding:0.25rem 0.45rem; font-size:0.8rem;"
-                       placeholder="MM:SS" @bind="_customJumpTime" />
-                <button class="btn btn-secondary btn-sm" @onclick="JumpPreviewCustomAsync">Go</button>
-            </div>
+            <span style="font-size:0.78rem; color:var(--text-muted);">
+                Click or drag anywhere on the timeline below to scrub to any scene (Space = Play/Pause, &larr;/&rarr; = &plusmn;10s)
+            </span>
         </div>
 
-        <div class="player-wrapper">
-            <video id="moviePreviewPlayer" class="player-video" controls preload="none" crossorigin="anonymous">
-                <source src="@BuildVideoStreamUrl()" type="video/mp4" />
-                @if (SelectedPreviewTrack is not null)
-                {
-                    <track kind="subtitles"
-                           src="@BuildSubtitleVttUrl(SelectedPreviewTrack)"
-                           srclang="@SelectedPreviewTrack.LanguageCode"
-                           label="@SelectedPreviewTrack.LanguageName"
-                           default />
-                }
-            </video>
+        <div id="moviePlayerContainer" class="player-wrapper" tabindex="0">
+            <div class="player-stage">
+                <video id="moviePreviewPlayer" class="player-video" preload="none" crossorigin="anonymous"></video>
+                <div class="vp-loading">Seeking &amp; buffering scene...</div>
+            </div>
+            <div class="vp-controls">
+                <div class="vp-timeline" title="Click or drag anywhere to seek">
+                    <div class="vp-timeline-tooltip">00:00</div>
+                    <div class="vp-timeline-track">
+                        <div class="vp-timeline-fill"></div>
+                        <div class="vp-timeline-thumb"></div>
+                    </div>
+                </div>
+                <div class="vp-bar-row">
+                    <div class="vp-btn-group">
+                        <button type="button" class="vp-icon-btn vp-play-btn" title="Play (Space)">&#9654;</button>
+                        <button type="button" class="vp-icon-btn vp-back-btn" title="Back 10s (Left Arrow)">-10s</button>
+                        <button type="button" class="vp-icon-btn vp-fwd-btn" title="Forward 10s (Right Arrow)">+10s</button>
+                        <span class="vp-time">00:00 / @FormatHelper.FormatDuration(_movie.DurationSeconds)</span>
+                    </div>
+                    <div class="vp-btn-group">
+                        <button type="button" class="vp-icon-btn vp-mute-btn" title="Mute / Unmute">&#128266;</button>
+                        <input type="range" class="vp-volume" min="0" max="1" step="0.05" value="1" title="Volume" />
+                        <button type="button" class="vp-icon-btn vp-cc-btn active" title="Toggle Subtitles">CC</button>
+                        <button type="button" class="vp-icon-btn vp-fs-btn" title="Fullscreen">&#x26F6;</button>
+                    </div>
+                </div>
+            </div>
         </div>
 
         @if (SelectedPreviewTrack is not null && SelectedPreviewTrack.SourceType != SubtitleSourceType.Embedded)
@@ -758,9 +758,8 @@ else
 
     // Preview player state
     private int _selectedPreviewSubId;
-    private int _previewStartSeconds;
     private int _previewManualOffsetMs;
-    private string _customJumpTime = string.Empty;
+    private bool _playerInitialized;
     private SyncEnginePreference _selectedSyncEngine = SyncEnginePreference.Alass;
 
     // Subtitle search/swap modal state
@@ -788,6 +787,15 @@ else
     {
         ProgressNotifier.OnProgress += HandleJobProgress;
         await LoadMovieAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_playerInitialized && !_loading && _movie is not null)
+        {
+            _playerInitialized = true;
+            await InitPlayerJsAsync();
+        }
     }
 
     private async Task LoadMovieAsync(bool reloadPlayerTrack = false)
@@ -828,19 +836,16 @@ else
 
             _ = InvokeAsync(async () =>
             {
-                await LoadMovieAsync(reloadPlayerTrack: update.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch);
-                if (update.JobType == BackgroundJobType.MkvCompile)
+                await LoadMovieAsync(reloadPlayerTrack: update.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch or BackgroundJobType.MkvCompile);
+                if (update.JobType == BackgroundJobType.MkvCompile && _movie is not null)
                 {
                     try
                     {
-                        var track = SelectedPreviewTrack;
                         await JS.InvokeVoidAsync(
-                            "movieInfoPlayer.restoreVideoSource",
+                            "movieInfoPlayer.updateMovieMetadata",
                             "moviePreviewPlayer",
-                            BuildVideoStreamUrl(),
-                            track is not null ? BuildSubtitleVttUrl(track) : null,
-                            track?.LanguageCode,
-                            track?.LanguageName);
+                            _movie.DurationSeconds ?? 0,
+                            IsBrowserDirectPlay(_movie));
                     }
                     catch { }
                 }
@@ -961,13 +966,38 @@ else
     }
 
     // Preview player helpers
-    private string BuildVideoStreamUrl() =>
-        _previewStartSeconds > 0
-            ? $"/api/media/{Id}/stream?start={_previewStartSeconds}"
-            : $"/api/media/{Id}/stream";
+    private static bool IsBrowserDirectPlay(Movie movie) =>
+        string.Equals(movie.Container, "mp4", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(movie.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase);
 
-    private string BuildSubtitleVttUrl(MovieSubtitleTrack track) =>
-        $"/api/subtitles/{track.Id}/vtt?v={track.Revision}&startSec={_previewStartSeconds}&offsetMs={_previewManualOffsetMs}";
+    private string BuildSubtitleVttBaseUrl(MovieSubtitleTrack track) =>
+        $"/api/subtitles/{track.Id}/vtt?v={track.Revision}&offsetMs={_previewManualOffsetMs}";
+
+    private async Task InitPlayerJsAsync()
+    {
+        if (_movie is null) return;
+        try
+        {
+            var track = SelectedPreviewTrack;
+            await JS.InvokeVoidAsync("movieInfoPlayer.init", new
+            {
+                containerId = "moviePlayerContainer",
+                videoId = "moviePreviewPlayer",
+                movieId = _movie.Id,
+                durationSeconds = _movie.DurationSeconds ?? 0,
+                isDirectPlay = IsBrowserDirectPlay(_movie),
+                trackUrlBase = track is not null ? BuildSubtitleVttBaseUrl(track) : null,
+                trackLang = track?.LanguageCode,
+                trackLabel = track?.LanguageName
+            });
+        }
+        catch (JSDisconnectedException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
 
     private async Task SelectSubtitleForPreviewAsync(MovieSubtitleTrack sub)
     {
@@ -984,27 +1014,6 @@ else
             _previewManualOffsetMs = 0;
             await RefreshPlayerTrackJsAsync();
         }
-    }
-
-    private async Task JumpPreviewToSecondsAsync(int seconds)
-    {
-        _previewStartSeconds = Math.Max(0, seconds);
-        await ReloadVideoAndTrackJsAsync(autoPlay: true);
-    }
-
-    private async Task JumpPreviewCustomAsync()
-    {
-        if (string.IsNullOrWhiteSpace(_customJumpTime)) return;
-        var parts = _customJumpTime.Trim().Split(':');
-        int totalSec = 0;
-        if (parts.Length == 2 && int.TryParse(parts[0], out var m) && int.TryParse(parts[1], out var s))
-            totalSec = m * 60 + s;
-        else if (parts.Length == 3 && int.TryParse(parts[0], out var h) && int.TryParse(parts[1], out m) && int.TryParse(parts[2], out s))
-            totalSec = h * 3600 + m * 60 + s;
-        else if (int.TryParse(_customJumpTime.Trim(), out var rawSec))
-            totalSec = rawSec;
-
-        await JumpPreviewToSecondsAsync(totalSec);
     }
 
     private async Task NudgePreviewOffsetAsync(int deltaMs)
@@ -1037,39 +1046,17 @@ else
             var track = SelectedPreviewTrack;
             if (track is null)
             {
-                await JS.InvokeVoidAsync("movieInfoPlayer.reloadTrack", "moviePreviewPlayer", null, null, null);
+                await JS.InvokeVoidAsync("movieInfoPlayer.updateTrack", "moviePreviewPlayer", null, null, null);
             }
             else
             {
                 await JS.InvokeVoidAsync(
-                    "movieInfoPlayer.reloadTrack",
+                    "movieInfoPlayer.updateTrack",
                     "moviePreviewPlayer",
-                    BuildSubtitleVttUrl(track),
+                    BuildSubtitleVttBaseUrl(track),
                     track.LanguageCode,
                     track.LanguageName);
             }
-        }
-        catch (JSDisconnectedException)
-        {
-        }
-        catch (InvalidOperationException)
-        {
-        }
-    }
-
-    private async Task ReloadVideoAndTrackJsAsync(bool autoPlay)
-    {
-        try
-        {
-            var track = SelectedPreviewTrack;
-            await JS.InvokeVoidAsync(
-                "movieInfoPlayer.reloadVideoAndTrack",
-                "moviePreviewPlayer",
-                BuildVideoStreamUrl(),
-                track is not null ? BuildSubtitleVttUrl(track) : null,
-                track?.LanguageCode,
-                track?.LanguageName,
-                autoPlay);
         }
         catch (JSDisconnectedException)
         {

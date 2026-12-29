@@ -84,6 +84,7 @@ app.MapGet("/api/subtitles/{subtitleId:int}/vtt", async (
     IDbContextFactory<MovieInfoDbContext> dbFactory,
     IMediaInspector mediaInspector,
     ISubtitleEncodingConverter encodingConverter,
+    AppDataPaths paths,
     HttpContext httpContext,
     CancellationToken ct) =>
 {
@@ -101,11 +102,31 @@ app.MapGet("/api/subtitles/{subtitleId:int}/vtt", async (
         if (movie is null || track.StreamIndex is null || !File.Exists(movie.FilePath))
             return Results.NotFound();
 
-        var extractedVtt = await mediaInspector.ExtractSubtitleAsVttAsync(movie.FilePath, track.StreamIndex.Value, ct);
-        if (string.IsNullOrWhiteSpace(extractedVtt))
-            return Results.NotFound("Could not extract embedded text subtitle track.");
+        // Cache extracted embedded WebVTT so seeking across the timeline is instant (<5ms)
+        var cacheFile = Path.Combine(
+            paths.TempDirectory,
+            $"vtt_m{movie.Id}_s{track.StreamIndex.Value}_{movie.FileLastWriteUtc.Ticks}.vtt");
 
-        rawSubtitleText = extractedVtt;
+        if (File.Exists(cacheFile) && new FileInfo(cacheFile).Length > 0)
+        {
+            rawSubtitleText = await File.ReadAllTextAsync(cacheFile, Encoding.UTF8, ct);
+        }
+        else
+        {
+            var extractedVtt = await mediaInspector.ExtractSubtitleAsVttAsync(movie.FilePath, track.StreamIndex.Value, ct);
+            if (string.IsNullOrWhiteSpace(extractedVtt))
+                return Results.NotFound("Could not extract embedded text subtitle track.");
+
+            rawSubtitleText = extractedVtt;
+            try
+            {
+                await File.WriteAllTextAsync(cacheFile, rawSubtitleText, new UTF8Encoding(false), ct);
+            }
+            catch
+            {
+                // non-fatal cache write failure
+            }
+        }
     }
     else
     {

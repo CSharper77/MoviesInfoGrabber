@@ -254,23 +254,38 @@ else
     private MovieSortOption _sort = MovieSortOption.TitleAsc;
     private bool _loading = true;
     private bool _isScanning;
+    private bool _disposed;
+    private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private DateTime _lastLiveRefreshUtc = DateTime.MinValue;
 
     protected override async Task OnInitializedAsync()
     {
         _isScanning = JobQueue.HasActiveJob(BackgroundJobType.LibraryScan);
         ProgressNotifier.OnProgress += HandleJobProgress;
-        await LoadDashboardAsync();
+        await LoadDashboardAsync(showLoadingSpinner: true);
     }
 
-    private async Task LoadDashboardAsync()
+    private async Task LoadDashboardAsync(bool showLoadingSpinner = false)
     {
-        _loading = true;
-        var (movies, summary, reqLangs) = await MovieQueries.GetDashboardDataAsync(_search, _filter, _sort);
-        _movies = movies;
-        _summary = summary;
-        _requiredLanguages = reqLangs;
-        _requiredCodes = reqLangs.Select(l => l.Code).ToList();
-        _loading = false;
+        await _refreshLock.WaitAsync();
+        try
+        {
+            if (_disposed) return;
+            if (showLoadingSpinner)
+                _loading = true;
+
+            var (movies, summary, reqLangs) = await MovieQueries.GetDashboardDataAsync(_search, _filter, _sort);
+            _movies = movies;
+            _summary = summary;
+            _requiredLanguages = reqLangs;
+            _requiredCodes = reqLangs.Select(l => l.Code).ToList();
+            _loading = false;
+            _lastLiveRefreshUtc = DateTime.UtcNow;
+        }
+        finally
+        {
+            _refreshLock.Release();
+        }
     }
 
     private async Task StartLibraryScanAsync()
@@ -285,14 +300,21 @@ else
 
     private void HandleJobProgress(JobProgressUpdate update)
     {
+        if (_disposed) return;
+
         if (update.JobType == BackgroundJobType.LibraryScan)
         {
             _isScanning = update.Status is BackgroundJobStatus.Queued or BackgroundJobStatus.Running;
-            if (update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed)
+
+            var isTerminal = update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed;
+            var isIndexedStep = update.Message.StartsWith("Indexed ", StringComparison.OrdinalIgnoreCase);
+            var throttledElapsed = (DateTime.UtcNow - _lastLiveRefreshUtc).TotalMilliseconds >= 600;
+
+            if (isTerminal || (update.Status == BackgroundJobStatus.Running && (isIndexedStep || throttledElapsed)))
             {
                 _ = InvokeAsync(async () =>
                 {
-                    await LoadDashboardAsync();
+                    await LoadDashboardAsync(showLoadingSpinner: false);
                     StateHasChanged();
                 });
             }
@@ -305,7 +327,7 @@ else
         {
             _ = InvokeAsync(async () =>
             {
-                await LoadDashboardAsync();
+                await LoadDashboardAsync(showLoadingSpinner: false);
                 StateHasChanged();
             });
         }
@@ -357,6 +379,8 @@ else
 
     public void Dispose()
     {
+        _disposed = true;
         ProgressNotifier.OnProgress -= HandleJobProgress;
+        _refreshLock.Dispose();
     }
 }
