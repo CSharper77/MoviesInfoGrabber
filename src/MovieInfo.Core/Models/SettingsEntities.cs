@@ -21,7 +21,8 @@ public class AppSettings
     public string DefaultSubtitleLanguageCode { get; set; } = "en";
     public bool AutoConvertEncodingToUtf8 { get; set; } = true;
 
-    // Sync & MKV Build Preferences
+    // Sync, Preview & MKV Build Preferences
+    public PreviewHardwareAccel PreviewHardwareAcceleration { get; set; } = PreviewHardwareAccel.Auto;
     public SyncEnginePreference DefaultSyncEngine { get; set; } = SyncEnginePreference.Alass;
     public bool KeepOriginalBackup { get; set; } = false;
     public bool DeleteLooseSrtAfterMux { get; set; } = true;

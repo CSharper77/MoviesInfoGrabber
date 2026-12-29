@@ -318,13 +318,24 @@
     </div>
 </section>
 
-<!-- 4. Sync & MKV Build Preferences -->
+<!-- 4. Preview, Sync & MKV Build Preferences -->
 <section class="panel">
     <div class="panel-header">
-        <h2>4. Sync &amp; MKV Build Preferences</h2>
+        <h2>4. Preview, Sync &amp; MKV Build Preferences</h2>
     </div>
 
     <div class="settings-grid">
+        <div class="form-field">
+            <label>In-Browser Preview GPU Hardware Acceleration</label>
+            <select class="select" @bind="_settings.PreviewHardwareAcceleration">
+                <option value="@PreviewHardwareAccel.Auto">Auto (NVIDIA NVENC / VAAPI if available, else CPU)</option>
+                <option value="@PreviewHardwareAccel.NvidiaNvenc">NVIDIA GPU (NVENC — h264_nvenc)</option>
+                <option value="@PreviewHardwareAccel.Vaapi">Intel / AMD GPU (VAAPI — h264_vaapi)</option>
+                <option value="@PreviewHardwareAccel.Cpu">CPU Only (libx264)</option>
+            </select>
+            <span class="form-hint">Accelerates in-browser MKV/HEVC preview streaming on NVIDIA GPUs (automatically falls back to CPU if unavailable).</span>
+        </div>
+
         <div class="form-field">
             <label>Default Subtitle Sync Engine</label>
             <select class="select" @bind="_settings.DefaultSyncEngine">
@@ -749,6 +760,15 @@
                 var resolved = MovieInfo.Infrastructure.External.ToolPathResolver.Resolve(path);
                 var ok = await MovieInfo.Infrastructure.External.ProcessRunner.IsExecutableAvailableAsync(resolved, arg);
                 _toolStatuses.Add((name, ok, resolved));
+            }
+
+            var gpuProbe = await MovieInfo.Infrastructure.External.FfmpegPreviewBuilder.ProbeGpuEncodersAsync(
+                _settings.FfmpegPath, forceRefresh: true);
+            _toolStatuses.Add(("NVIDIA NVENC", gpuProbe.NvencAvailable,
+                gpuProbe.NvencAvailable ? $"h264_nvenc ready (preset: {gpuProbe.NvencPreset})" : (gpuProbe.NvencDiagnostic ?? "Not detected")));
+            if (gpuProbe.VaapiAvailable)
+            {
+                _toolStatuses.Add(("VAAPI", true, "h264_vaapi ready"));
             }
         }
         finally

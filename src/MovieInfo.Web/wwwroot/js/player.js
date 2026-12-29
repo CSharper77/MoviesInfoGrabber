@@ -11,20 +11,27 @@ window.movieInfoPlayer = (function () {
         return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
     }
 
+    function isEffectiveDirectPlay(state) {
+        return state.isDirectPlay && state.audioTrackIndex === 0;
+    }
+
     function buildStreamUrl(state, startSec) {
-        if (state.isDirectPlay) {
+        if (isEffectiveDirectPlay(state)) {
             return `/api/media/${state.movieId}/stream`;
         }
         const rounded = Math.max(0, Math.floor(startSec));
-        return rounded > 0
-            ? `/api/media/${state.movieId}/stream?start=${rounded}`
+        const qs = [];
+        if (rounded > 0) qs.push(`start=${rounded}`);
+        if (state.audioTrackIndex > 0) qs.push(`audioTrack=${state.audioTrackIndex}`);
+        return qs.length > 0
+            ? `/api/media/${state.movieId}/stream?${qs.join('&')}`
             : `/api/media/${state.movieId}/stream`;
     }
 
     function buildTrackUrl(state, startSec) {
         if (!state.trackUrlBase) return null;
         const sep = state.trackUrlBase.includes('?') ? '&' : '?';
-        const effectiveStart = state.isDirectPlay ? 0 : Math.max(0, Math.floor(startSec));
+        const effectiveStart = isEffectiveDirectPlay(state) ? 0 : Math.max(0, Math.floor(startSec));
         return `${state.trackUrlBase}${sep}startSec=${effectiveStart}`;
     }
 
@@ -72,7 +79,7 @@ window.movieInfoPlayer = (function () {
     function getCurrentMovieTime(state) {
         if (!state.video) return state.baseOffsetSec;
         const vt = isFinite(state.video.currentTime) ? state.video.currentTime : 0;
-        return state.isDirectPlay ? vt : (state.baseOffsetSec + vt);
+        return isEffectiveDirectPlay(state) ? vt : (state.baseOffsetSec + vt);
     }
 
     function getTotalDuration(state) {
@@ -112,7 +119,7 @@ window.movieInfoPlayer = (function () {
         const video = state.video;
         if (!video) return;
 
-        if (state.isDirectPlay) {
+        if (isEffectiveDirectPlay(state)) {
             if (!state.hasLoadedSource) {
                 video.src = buildStreamUrl(state, 0);
                 video.load();
@@ -185,6 +192,7 @@ window.movieInfoPlayer = (function () {
             movieId: config.movieId,
             durationSeconds: config.durationSeconds || 0,
             isDirectPlay: !!config.isDirectPlay,
+            audioTrackIndex: config.audioTrackIndex || 0,
             trackUrlBase: config.trackUrlBase || null,
             trackLang: config.trackLang || 'en',
             trackLabel: config.trackLabel || 'Subtitle',
@@ -342,6 +350,24 @@ window.movieInfoPlayer = (function () {
         updateUi(state);
     }
 
+    function setAudioTrack(videoId, audioTrackIndex) {
+        const state = instances.get(videoId);
+        if (!state) return;
+
+        const nextIdx = Math.max(0, parseInt(audioTrackIndex, 10) || 0);
+        if (state.audioTrackIndex === nextIdx) return;
+
+        const currentTime = getCurrentMovieTime(state);
+        const wasPlaying = state.video && !state.video.paused && !state.video.ended;
+        state.audioTrackIndex = nextIdx;
+
+        if (state.hasLoadedSource) {
+            // Seamlessly reload stream at the exact current timestamp with the selected audio track
+            state.hasLoadedSource = false;
+            seekTo(state, currentTime, wasPlaying || true);
+        }
+    }
+
     function updateTrack(videoId, trackUrlBase, lang, label) {
         const state = instances.get(videoId);
         if (!state) return;
@@ -389,6 +415,7 @@ window.movieInfoPlayer = (function () {
 
     return {
         init,
+        setAudioTrack,
         updateTrack,
         releaseVideo,
         updateMovieMetadata,

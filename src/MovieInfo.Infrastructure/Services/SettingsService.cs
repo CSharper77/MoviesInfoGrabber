@@ -48,6 +48,7 @@ public class SettingsService(
             existing.TmdbReadAccessToken = settings.TmdbReadAccessToken.Trim();
             existing.DefaultSubtitleLanguageCode = LanguageCodes.NormalizeToIso1(settings.DefaultSubtitleLanguageCode);
             existing.AutoConvertEncodingToUtf8 = settings.AutoConvertEncodingToUtf8;
+            existing.PreviewHardwareAcceleration = settings.PreviewHardwareAcceleration;
             existing.DefaultSyncEngine = settings.DefaultSyncEngine;
             existing.KeepOriginalBackup = settings.KeepOriginalBackup;
             existing.DeleteLooseSrtAfterMux = settings.DeleteLooseSrtAfterMux;
@@ -60,9 +61,10 @@ public class SettingsService(
         }
 
         await db.SaveChangesAsync(cancellationToken);
-        logger?.LogInformation("[Settings] Saved AppSettings (AutoScan={AutoScan}/{Interval}s, ParallelWorkers={Workers}, TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
+        logger?.LogInformation("[Settings] Saved AppSettings (AutoScan={AutoScan}/{Interval}s, ParallelWorkers={Workers}, PreviewAccel={Accel}, TmdbEnabled={Tmdb}, DefaultSub={Sub}, SyncEngine={Engine}, MinSizeMb={MinMb})",
             settings.AutoScanEnabled, Math.Max(10, settings.AutoScanIntervalSeconds),
             Math.Clamp(settings.ScannerMaxParallelism, 1, 16),
+            settings.PreviewHardwareAcceleration,
             settings.TmdbEnabled, settings.DefaultSubtitleLanguageCode, settings.DefaultSyncEngine, settings.MinimumFileSizeMb);
     }
 

@@ -103,6 +103,15 @@ using (var scope = app.Services.CreateScope())
             "[CLI Check] {Tool}: {Status} (configured='{Configured}', resolved='{Resolved}')",
             name, available ? "FOUND" : "MISSING", configured, resolved);
     }
+
+    var gpuProbe = await FfmpegPreviewBuilder.ProbeGpuEncodersAsync(appSettings.FfmpegPath, forceRefresh: true);
+    startupLogger.LogInformation(
+        "[GPU Check] NVIDIA NVENC (h264_nvenc): {Nvenc} (preset={Preset}, detail='{NvencDetail}') | VAAPI: {Vaapi} | Setting={Pref}",
+        gpuProbe.NvencAvailable ? "AVAILABLE" : "UNAVAILABLE",
+        gpuProbe.NvencPreset ?? "none",
+        gpuProbe.NvencDiagnostic ?? "ok",
+        gpuProbe.VaapiAvailable ? "AVAILABLE" : "UNAVAILABLE",
+        appSettings.PreviewHardwareAcceleration);
 }
 
 app.UseForwardedHeaders();
@@ -263,6 +272,7 @@ app.MapGet("/api/subtitles/{subtitleId:int}/vtt", async (
 app.MapGet("/api/media/{movieId:int}/stream", async (
     int movieId,
     double? start,
+    int? audioTrack,
     IDbContextFactory<MovieInfoDbContext> dbFactory,
     ISettingsService settingsService,
     IMediaStreamRegistry streamRegistry,
@@ -283,9 +293,11 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
     using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
     var streamToken = linkedCts.Token;
     var startSeconds = Math.Max(0, start ?? 0);
+    var audioIdx = Math.Max(0, audioTrack ?? 0);
 
-    // Direct range streaming for browser-native MP4/H.264 when starting at 0
+    // Direct range streaming for browser-native MP4/H.264 when starting at 0 with default audio track
     if (startSeconds == 0 &&
+        audioIdx == 0 &&
         string.Equals(movie.Container, "mp4", StringComparison.OrdinalIgnoreCase) &&
         string.Equals(movie.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase))
     {
@@ -296,116 +308,126 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
         return;
     }
 
-    // Lightweight on-the-fly fragmented MP4 preview via ffmpeg for MKV/AVI/HEVC or seeked dialogue jumps
+    // Lightweight on-the-fly fragmented MP4 preview via ffmpeg (uses NVIDIA NVENC / VAAPI when available, falls back to CPU)
     var settings = await settingsService.GetAppSettingsAsync(streamToken);
     var resolvedFfmpeg = ToolPathResolver.Resolve(settings.FfmpegPath);
-    log.LogInformation("Starting ffmpeg preview stream for movie #{MovieId} ('{File}') at {StartSec}s using '{Ffmpeg}'",
-        movieId, movie.FileName, startSeconds, resolvedFfmpeg);
+    var (effectiveAccel, nvencPreset) = await FfmpegPreviewBuilder.ResolveEffectiveAccelAsync(
+        settings.PreviewHardwareAcceleration, resolvedFfmpeg, streamToken);
 
-    var psi = new ProcessStartInfo
+    async Task<bool> TryStreamWithAccelAsync(PreviewHardwareAccel accel, string? preset)
     {
-        FileName = resolvedFfmpeg,
-        UseShellExecute = false,
-        RedirectStandardOutput = true,
-        RedirectStandardError = true,
-        CreateNoWindow = true
-    };
+        var sw = Stopwatch.StartNew();
+        log.LogInformation("Starting ffmpeg preview stream for movie #{MovieId} ('{File}', codec={Codec}, audio=0:a:{AudioIdx}) at {StartSec}s using '{Ffmpeg}' [Accel={Accel}, Preset={Preset}]",
+            movieId, movie.FileName, movie.VideoCodec ?? "unknown", audioIdx, startSeconds, resolvedFfmpeg, accel, preset ?? "default");
 
-    psi.ArgumentList.Add("-hide_banner");
-    psi.ArgumentList.Add("-loglevel");
-    psi.ArgumentList.Add("error");
-    if (startSeconds > 0)
-    {
-        psi.ArgumentList.Add("-ss");
-        psi.ArgumentList.Add(startSeconds.ToString("0.###", CultureInfo.InvariantCulture));
-    }
-    psi.ArgumentList.Add("-i");
-    psi.ArgumentList.Add(movie.FilePath);
-    psi.ArgumentList.Add("-map");
-    psi.ArgumentList.Add("0:v:0");
-    psi.ArgumentList.Add("-map");
-    psi.ArgumentList.Add("0:a:0?");
-    psi.ArgumentList.Add("-c:v");
-    psi.ArgumentList.Add("libx264");
-    psi.ArgumentList.Add("-preset");
-    psi.ArgumentList.Add("ultrafast");
-    psi.ArgumentList.Add("-tune");
-    psi.ArgumentList.Add("zerolatency");
-    psi.ArgumentList.Add("-crf");
-    psi.ArgumentList.Add("26");
-    psi.ArgumentList.Add("-vf");
-    psi.ArgumentList.Add("scale='min(1280,iw)':-2");
-    psi.ArgumentList.Add("-c:a");
-    psi.ArgumentList.Add("aac");
-    psi.ArgumentList.Add("-b:a");
-    psi.ArgumentList.Add("128k");
-    psi.ArgumentList.Add("-ac");
-    psi.ArgumentList.Add("2");
-    psi.ArgumentList.Add("-movflags");
-    psi.ArgumentList.Add("frag_keyframe+empty_moov+default_base_moof");
-    psi.ArgumentList.Add("-f");
-    psi.ArgumentList.Add("mp4");
-    psi.ArgumentList.Add("pipe:1");
-
-    using var process = new Process { StartInfo = psi };
-    try
-    {
-        if (!process.Start())
+        var psi = new ProcessStartInfo
         {
-            log.LogError("Failed to start ffmpeg preview process for movie #{MovieId}", movieId);
-            httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-            return;
+            FileName = resolvedFfmpeg,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+
+        foreach (var arg in FfmpegPreviewBuilder.BuildArguments(movie.FilePath, startSeconds, accel, preset, movie.VideoCodec, audioIdx))
+        {
+            psi.ArgumentList.Add(arg);
         }
-    }
-    catch (Exception ex)
-    {
-        log.LogError(ex, "Could not start ffmpeg ('{Ffmpeg}') for preview stream", resolvedFfmpeg);
-        httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-        await httpContext.Response.WriteAsync("ffmpeg is not available for browser preview transcoding.", ct);
-        return;
-    }
 
-    using var streamRegistration = streamRegistry.Register(movieId, linkedCts, process);
-
-    httpContext.Response.ContentType = "video/mp4";
-    httpContext.Response.Headers.CacheControl = "no-store";
-
-    // Drain stderr asynchronously so ffmpeg never deadlocks on full stderr pipe
-    var stderrTask = process.StandardError.ReadToEndAsync(streamToken);
-
-    try
-    {
-        await process.StandardOutput.BaseStream.CopyToAsync(httpContext.Response.Body, 65536, streamToken);
-    }
-    catch (OperationCanceledException)
-    {
-        log.LogDebug("Preview stream stopped/seeked for movie #{MovieId}", movieId);
-    }
-    catch (IOException)
-    {
-        log.LogDebug("Preview stream client disconnected for movie #{MovieId}", movieId);
-    }
-    finally
-    {
+        using var process = new Process { StartInfo = psi };
         try
         {
-            if (!process.HasExited)
+            if (!process.Start())
             {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(2000);
+                log.LogError("Failed to start ffmpeg preview process for movie #{MovieId}", movieId);
+                return false;
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // ignore
+            log.LogError(ex, "Could not start ffmpeg ('{Ffmpeg}') for preview stream", resolvedFfmpeg);
+            return false;
         }
+
+        using var streamRegistration = streamRegistry.Register(movieId, linkedCts, process);
+        var stderrTask = process.StandardError.ReadToEndAsync(streamToken);
+
+        var buffer = new byte[65536];
+        var wroteAnyBytes = false;
         try
         {
-            var err = await stderrTask;
-            if (!string.IsNullOrWhiteSpace(err))
-                log.LogWarning("ffmpeg preview stderr (movie #{MovieId}): {Stderr}", movieId, err.Trim());
+            var firstRead = await process.StandardOutput.BaseStream.ReadAsync(buffer, 0, buffer.Length, streamToken);
+            if (firstRead <= 0)
+            {
+                // Process produced zero video bytes (e.g. GPU encoder rejected stream) -> allow CPU fallback
+                var err = await stderrTask;
+                if (!string.IsNullOrWhiteSpace(err))
+                    log.LogWarning("ffmpeg preview ({Accel}) produced 0 bytes for movie #{MovieId} after {Ms} ms: {Stderr}", accel, movieId, sw.ElapsedMilliseconds, err.Trim());
+                return false;
+            }
+
+            log.LogInformation("Preview stream first video chunk ready for movie #{MovieId} ({Bytes} bytes in {Ms} ms) [Accel={Accel}]",
+                movieId, firstRead, sw.ElapsedMilliseconds, accel);
+
+            httpContext.Response.ContentType = "video/mp4";
+            httpContext.Response.Headers.CacheControl = "no-store";
+            await httpContext.Response.Body.WriteAsync(buffer.AsMemory(0, firstRead), streamToken);
+            await httpContext.Response.Body.FlushAsync(streamToken);
+            wroteAnyBytes = true;
+
+            int bytesRead;
+            while ((bytesRead = await process.StandardOutput.BaseStream.ReadAsync(buffer, 0, buffer.Length, streamToken)) > 0)
+            {
+                await httpContext.Response.Body.WriteAsync(buffer.AsMemory(0, bytesRead), streamToken);
+            }
+            return true;
         }
-        catch { }
+        catch (OperationCanceledException)
+        {
+            log.LogDebug("Preview stream stopped/seeked for movie #{MovieId}", movieId);
+            return true;
+        }
+        catch (IOException)
+        {
+            log.LogDebug("Preview stream client disconnected for movie #{MovieId}", movieId);
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(2000);
+                }
+            }
+            catch { }
+
+            if (wroteAnyBytes)
+            {
+                try
+                {
+                    var err = await stderrTask;
+                    if (!string.IsNullOrWhiteSpace(err))
+                        log.LogWarning("ffmpeg preview stderr (movie #{MovieId}): {Stderr}", movieId, err.Trim());
+                }
+                catch { }
+            }
+        }
+    }
+
+    var streamed = await TryStreamWithAccelAsync(effectiveAccel, nvencPreset);
+    if (!streamed && effectiveAccel != PreviewHardwareAccel.Cpu && !streamToken.IsCancellationRequested)
+    {
+        log.LogWarning("GPU preview failed for movie #{MovieId}; retrying automatically with CPU libx264...", movieId);
+        streamed = await TryStreamWithAccelAsync(PreviewHardwareAccel.Cpu, null);
+    }
+
+    if (!streamed && !httpContext.Response.HasStarted)
+    {
+        httpContext.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        await httpContext.Response.WriteAsync("Preview transcoding failed. Check server logs for ffmpeg details.", ct);
     }
 });
 

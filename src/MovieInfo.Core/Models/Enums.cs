@@ -66,3 +66,11 @@ public enum MovieSortOption
     RecentlyAdded = 4,
     FileSizeDesc = 5
 }
+
+public enum PreviewHardwareAccel
+{
+    Auto = 0,
+    Cpu = 1,
+    NvidiaNvenc = 2,
+    Vaapi = 3
+}

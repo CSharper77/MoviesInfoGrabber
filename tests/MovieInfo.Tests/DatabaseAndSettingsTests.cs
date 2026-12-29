@@ -228,12 +228,14 @@ public class DatabaseAndSettingsTests
             settings.AutoScanEnabled = true;
             settings.AutoScanIntervalSeconds = 45;
             settings.ScannerMaxParallelism = 6;
+            settings.PreviewHardwareAcceleration = MovieInfo.Core.Models.PreviewHardwareAccel.NvidiaNvenc;
             await settingsService.SaveAppSettingsAsync(settings);
 
             var reloadedSettings = await settingsService.GetAppSettingsAsync();
             Assert.True(reloadedSettings.AutoScanEnabled);
             Assert.Equal(45, reloadedSettings.AutoScanIntervalSeconds);
             Assert.Equal(6, reloadedSettings.ScannerMaxParallelism);
+            Assert.Equal(MovieInfo.Core.Models.PreviewHardwareAccel.NvidiaNvenc, reloadedSettings.PreviewHardwareAcceleration);
 
             await settingsService.AddOrUpdateLibraryPathAsync(new MovieInfo.Core.Models.MediaLibraryPath
             {

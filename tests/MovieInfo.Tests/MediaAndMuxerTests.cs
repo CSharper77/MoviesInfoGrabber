@@ -93,6 +93,30 @@ public class MediaAndMuxerTests
     }
 
     [Fact]
+    public void FfmpegPreviewBuilder_BuildsNvidiaNvencAndCpuArguments()
+    {
+        var nvencH264 = FfmpegPreviewBuilder.BuildArguments("/movies/Dune.mkv", 1230, PreviewHardwareAccel.NvidiaNvenc, "p1", "h264");
+        Assert.Contains("-hwaccel", nvencH264);
+        Assert.Contains("cuda", nvencH264);
+        Assert.Contains("-ss", nvencH264);
+        Assert.Contains("1230", nvencH264);
+        Assert.Contains("h264_nvenc", nvencH264);
+        Assert.Contains("-sn", nvencH264);
+        Assert.Contains("-flush_packets", nvencH264);
+
+        var nvencHevc = FfmpegPreviewBuilder.BuildArguments("/movies/WorldWarZ.mkv", 3372, PreviewHardwareAccel.NvidiaNvenc, "p1", "hevc", audioTrackIndex: 1);
+        Assert.DoesNotContain("-hwaccel", nvencHevc);
+        Assert.Contains("-skip_loop_filter", nvencHevc);
+        Assert.Contains("h264_nvenc", nvencHevc);
+        Assert.Contains("0:a:1?", nvencHevc);
+
+        var cpuArgs = FfmpegPreviewBuilder.BuildArguments("/movies/Dune.mkv", 0, PreviewHardwareAccel.Cpu);
+        Assert.Contains("libx264", cpuArgs);
+        Assert.Contains("0:a:0?", cpuArgs);
+        Assert.DoesNotContain("-ss", cpuArgs);
+    }
+
+    [Fact]
     public void MkvMergeMuxer_BuildsStreamCopyArgumentsWithCoverAndLanguageTags()
     {
         var request = new MkvMuxRequest(

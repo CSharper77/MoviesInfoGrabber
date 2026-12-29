@@ -18,6 +18,7 @@ public class DatabaseInitializer(
         await EnsureColumnExistsAsync(db, "AppSettings", "AutoScanEnabled", "INTEGER NOT NULL DEFAULT 1", cancellationToken);
         await EnsureColumnExistsAsync(db, "AppSettings", "AutoScanIntervalSeconds", "INTEGER NOT NULL DEFAULT 300", cancellationToken);
         await EnsureColumnExistsAsync(db, "AppSettings", "ScannerMaxParallelism", "INTEGER NOT NULL DEFAULT 4", cancellationToken);
+        await EnsureColumnExistsAsync(db, "AppSettings", "PreviewHardwareAcceleration", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
 
         // Enable WAL mode for better concurrent read/write performance with background jobs
         try
@@ -43,6 +44,7 @@ public class DatabaseInitializer(
                 TmdbReadAccessToken = string.Empty,
                 DefaultSubtitleLanguageCode = "en",
                 AutoConvertEncodingToUtf8 = true,
+                PreviewHardwareAcceleration = PreviewHardwareAccel.Auto,
                 DefaultSyncEngine = SyncEnginePreference.Alass,
                 KeepOriginalBackup = false,
                 DeleteLooseSrtAfterMux = true,

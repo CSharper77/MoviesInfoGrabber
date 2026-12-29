@@ -56,6 +56,8 @@ RUN mkdir -p /data/posters /movies
 
 ENV ASPNETCORE_URLS=http://+:8080 \
     DOTNET_EnableDiagnostics=0 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
     MovieInfo__DataDirectory=/data \
     ConnectionStrings__DefaultConnection="Data Source=/data/movieinfo.db"
 

@@ -461,20 +461,38 @@ else
         </div>
 
         <div class="player-controls-bar">
-            <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
-                <label style="font-size:0.8rem; color:var(--text-secondary);">Preview Subtitle:</label>
-                <select class="select" value="@_selectedPreviewSubId" @onchange="OnPreviewSubtitleDropdownChangedAsync">
-                    <option value="0">— None —</option>
-                    @foreach (var s in _movie.SubtitleTracks)
-                    {
-                        <option value="@s.Id">
-                            [@s.LanguageCode.ToUpperInvariant()] @(s.SourceType == SubtitleSourceType.Embedded ? $"Embedded #{s.StreamIndex}" : Path.GetFileName(s.ExternalFilePath ?? "sub.srt"))
-                        </option>
-                    }
-                </select>
+            <div style="display:flex; align-items:center; gap:0.85rem; flex-wrap:wrap;">
+                @if (_movie.AudioTracks.Count > 0)
+                {
+                    <div style="display:flex; align-items:center; gap:0.45rem;">
+                        <label style="font-size:0.8rem; color:var(--text-secondary);">Preview Audio:</label>
+                        <select class="select" value="@_selectedPreviewAudioIndex" @onchange="OnPreviewAudioDropdownChangedAsync">
+                            @for (var ai = 0; ai < _movie.AudioTracks.Count; ai++)
+                            {
+                                var audio = _movie.AudioTracks[ai];
+                                <option value="@ai">
+                                    [@audio.LanguageCode.ToUpperInvariant()] @audio.LanguageName &middot; @audio.Codec.ToUpperInvariant() @(audio.ChannelLayout ?? $"{audio.Channels}ch")@(audio.IsDefault ? " (Default)" : "")@(!string.IsNullOrWhiteSpace(audio.Title) ? $" — {audio.Title}" : "")
+                                </option>
+                            }
+                        </select>
+                    </div>
+                }
+
+                <div style="display:flex; align-items:center; gap:0.45rem;">
+                    <label style="font-size:0.8rem; color:var(--text-secondary);">Preview Subtitle:</label>
+                    <select class="select" value="@_selectedPreviewSubId" @onchange="OnPreviewSubtitleDropdownChangedAsync">
+                        <option value="0">— None —</option>
+                        @foreach (var s in _movie.SubtitleTracks)
+                        {
+                            <option value="@s.Id">
+                                [@s.LanguageCode.ToUpperInvariant()] @(s.SourceType == SubtitleSourceType.Embedded ? $"Embedded #{s.StreamIndex}" : Path.GetFileName(s.ExternalFilePath ?? "sub.srt"))
+                            </option>
+                        }
+                    </select>
+                </div>
             </div>
             <span style="font-size:0.78rem; color:var(--text-muted);">
-                Click or drag anywhere on the timeline below to scrub to any scene (Space = Play/Pause, &larr;/&rarr; = &plusmn;10s)
+                Click or drag anywhere on the timeline below to scrub (Space = Play/Pause, &larr;/&rarr; = &plusmn;10s)
             </span>
         </div>
 
@@ -757,6 +775,7 @@ else
     private bool _statusError;
 
     // Preview player state
+    private int _selectedPreviewAudioIndex;
     private int _selectedPreviewSubId;
     private int _previewManualOffsetMs;
     private bool _playerInitialized;
@@ -810,6 +829,17 @@ else
 
         if (_movie is not null)
         {
+            if (_selectedPreviewAudioIndex >= _movie.AudioTracks.Count)
+            {
+                var defAudioIdx = _movie.AudioTracks.FindIndex(a => a.IsDefault);
+                _selectedPreviewAudioIndex = defAudioIdx >= 0 ? defAudioIdx : 0;
+            }
+            else if (!_playerInitialized && _movie.AudioTracks.Count > 0)
+            {
+                var defAudioIdx = _movie.AudioTracks.FindIndex(a => a.IsDefault);
+                _selectedPreviewAudioIndex = defAudioIdx >= 0 ? defAudioIdx : 0;
+            }
+
             if (_selectedPreviewSubId == 0 || !_movie.SubtitleTracks.Any(s => s.Id == _selectedPreviewSubId))
             {
                 var firstExt = _movie.SubtitleTracks.FirstOrDefault(s => s.SourceType != SubtitleSourceType.Embedded)
@@ -986,6 +1016,7 @@ else
                 movieId = _movie.Id,
                 durationSeconds = _movie.DurationSeconds ?? 0,
                 isDirectPlay = IsBrowserDirectPlay(_movie),
+                audioTrackIndex = _selectedPreviewAudioIndex,
                 trackUrlBase = track is not null ? BuildSubtitleVttBaseUrl(track) : null,
                 trackLang = track?.LanguageCode,
                 trackLabel = track?.LanguageName
@@ -1004,6 +1035,24 @@ else
         _selectedPreviewSubId = sub.Id;
         _previewManualOffsetMs = 0;
         await RefreshPlayerTrackJsAsync();
+    }
+
+    private async Task OnPreviewAudioDropdownChangedAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var audioIdx))
+        {
+            _selectedPreviewAudioIndex = Math.Max(0, audioIdx);
+            try
+            {
+                await JS.InvokeVoidAsync("movieInfoPlayer.setAudioTrack", "moviePreviewPlayer", _selectedPreviewAudioIndex);
+            }
+            catch (JSDisconnectedException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
     }
 
     private async Task OnPreviewSubtitleDropdownChangedAsync(ChangeEventArgs e)
