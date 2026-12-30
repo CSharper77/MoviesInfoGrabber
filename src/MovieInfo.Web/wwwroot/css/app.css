@@ -3130,6 +3130,32 @@ a {
     box-shadow: 0 12px 26px rgba(0, 0, 0, 0.45);
 }
 
+.nle-launcher-card:disabled {
+    opacity: 0.65;
+    cursor: wait;
+}
+
+.nle-launcher-card.is-opening {
+    opacity: 1;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+}
+
+.nle-launcher-opening-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(9, 13, 22, 0.72);
+    backdrop-filter: blur(2px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    color: #93c5fd;
+    font-size: 0.82rem;
+    font-weight: 600;
+}
+
 .nle-launcher-poster {
     position: relative;
     width: 100%;

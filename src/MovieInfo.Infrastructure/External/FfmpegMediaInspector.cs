@@ -449,12 +449,13 @@ public class FfmpegMediaInspector(
         int? subtitleTrackOrder = null)
     {
         var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
-        var ffmpeg = settings.FfmpegPath;
+        var ffmpeg = ToolPathResolver.Resolve(settings.FfmpegPath);
 
         var args = new[]
         {
             "-v", "error",
             "-i", mediaFilePath,
+            "-vn", "-an", "-dn",
             "-map", $"0:{subtitleStreamIndex}",
             "-f", "webvtt",
             "-"
@@ -465,12 +466,13 @@ public class FfmpegMediaInspector(
             return result.StandardOutput;
 
         // Fallback: map by 0-based subtitle stream order (handles MKV track ID vs FFmpeg stream index mismatches)
-        if (subtitleTrackOrder is >= 0)
+        if (subtitleTrackOrder is >= 0 && !cancellationToken.IsCancellationRequested)
         {
             var fallbackArgs = new[]
             {
                 "-v", "error",
                 "-i", mediaFilePath,
+                "-vn", "-an", "-dn",
                 "-map", $"0:s:{subtitleTrackOrder.Value}",
                 "-f", "webvtt",
                 "-"

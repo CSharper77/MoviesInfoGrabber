@@ -190,7 +190,14 @@ public class SceneCutterService(
                 subtitleTrackOrder: track.TrackOrder);
             if (!string.IsNullOrWhiteSpace(extracted))
             {
-                try { await File.WriteAllTextAsync(cacheFile, extracted, new UTF8Encoding(false), ct); } catch { }
+                try
+                {
+                    Directory.CreateDirectory(dataPaths.TempDirectory);
+                    var tmpCache = $"{cacheFile}.{Guid.NewGuid():N}.tmp";
+                    await File.WriteAllTextAsync(tmpCache, extracted, new UTF8Encoding(false), ct);
+                    File.Move(tmpCache, cacheFile, overwrite: true);
+                }
+                catch { }
             }
             return extracted;
         }

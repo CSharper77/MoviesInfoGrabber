@@ -177,8 +177,10 @@
                 @foreach (var m in FilteredMovies)
                 {
                     var cacheBust = m.PosterUpdatedAtUtc?.Ticks ?? m.LastScannedAtUtc.Ticks;
-                    <button type="button"
-                            class="nle-launcher-card"
+                    var isOpeningThis = _switchingMovie && _switchingMovieId == m.Id;
+                    <button @key="m.Id"
+                            type="button"
+                            class="nle-launcher-card @(isOpeningThis ? "is-opening" : "")"
                             disabled="@_switchingMovie"
                             data-tooltip="Open '@m.Title' in Scene Cutter Studio"
                             @onclick="() => LoadMovieAsync(m.Id, isMovieSwitch: true)">
@@ -196,6 +198,13 @@
                             @if (!string.IsNullOrWhiteSpace(m.ResolutionLabel))
                             {
                                 <span class="nle-launcher-res">@m.ResolutionLabel</span>
+                            }
+                            @if (isOpeningThis)
+                            {
+                                <div class="nle-launcher-opening-overlay">
+                                    <Icon Name="refresh" Size="22" CssClass="icon-spin" />
+                                    <span>Opening...</span>
+                                </div>
                             }
                         </div>
                         <div class="nle-launcher-body">
@@ -580,50 +589,64 @@
                 </div>
 
                 <!-- Dialogue Cue Navigator (All Subtitle Cues Virtualized from Beginning to End) -->
-                @if (_selectedSubtitleTrackId is > 0 && _loadedCues.Count > 0)
+                @if (_selectedSubtitleTrackId is > 0 && (_loadingSubtitleTrack || _loadedCues.Count > 0))
                 {
                     var cueList = VisibleCueList;
                     <div class="nle-cue-drawer">
-                        <div class="nle-cue-drawer-head">
-                            <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
-                                <strong data-tooltip="Browse every line of dialogue in the selected subtitle track — click any line to jump straight to that moment"><Icon Name="captions" Size="15" /> Dialogue Cue Navigator</strong>
-                                <span class="tag tag-info">@cueList.Count shown · @CuesInsideCutCount in cut / @_loadedCues.Count total</span>
-                                <label class="checkbox-row" style="font-size:0.78rem; color:var(--text-secondary);" data-tooltip="Filter the list to show only dialogue lines within 25 seconds of your current IN–OUT cut range">
-                                    <input type="checkbox" @bind="_onlyShowCuesNearCut" />
-                                    <span>Only near cut</span>
-                                </label>
-                            </div>
-                            <input class="input"
-                                   type="search"
-                                   style="width:230px; padding:0.32rem 0.65rem; font-size:0.8rem;"
-                                   placeholder="Search all @_loadedCues.Count lines..."
-                                   data-tooltip="Search for any word or quote across the entire subtitle track to find the exact scene you want to cut"
-                                   @bind="_cueSearch"
-                                   @bind:event="oninput" />
-                        </div>
-
-                        <div class="nle-cue-list">
-                            <Virtualize Items="@cueList" Context="cue" OverscanCount="15" ItemSize="36">
-                                @{
-                                    var adjStart = Math.Max(0, cue.StartSeconds + _subtitleOffsetMs / 1000.0);
-                                    var adjEnd = Math.Max(adjStart + 0.1, cue.EndSeconds + _subtitleOffsetMs / 1000.0);
-                                    var inCut = adjEnd >= _inSeconds && adjStart <= _outSeconds;
-                                    var isAr = AssSubtitleGenerator.ContainsArabic(cue.Text);
-                                }
-                                <div class="nle-cue-row @(inCut ? "in-cut" : "")" @key="cue.Index">
-                                    <button type="button" class="nle-cue-time" data-tooltip="Jump the video player directly to this line and play" @onclick="() => SeekToSecondsAsync(adjStart, true)">
-                                        @AssSubtitleGenerator.FormatTimecode(adjStart)
-                                    </button>
-                                    <div class="nle-cue-text" dir="@(isAr ? "rtl" : "ltr")" data-tooltip="Click to seek to this dialogue line" @onclick="() => SeekToSecondsAsync(adjStart, true)">
-                                        @cue.Text
-                                    </div>
-                                    <div class="nle-cue-snap-btns">
-                                        <button type="button" class="nle-snap-btn nle-snap-in" data-tooltip="Snap Cut Start (IN) directly to the beginning of this dialogue line" @onclick="() => SetInFromCueAsync(adjStart)">[ In</button>
-                                        <button type="button" class="nle-snap-btn nle-snap-out" data-tooltip="Snap Cut End (OUT) directly to the end of this dialogue line (+0.25s tail)" @onclick="() => SetOutFromCueAsync(adjEnd)">Out ]</button>
-                                    </div>
+                        @if (_loadingSubtitleTrack && _loadedCues.Count == 0)
+                        {
+                            <div class="nle-cue-drawer-head">
+                                <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                                    <Icon Name="refresh" Size="15" CssClass="icon-spin" />
+                                    <strong>Dialogue Cue Navigator</strong>
+                                    <span class="tag tag-info">Extracting subtitle track in background...</span>
                                 </div>
-                            </Virtualize>
-                        </div>
+                                <span style="font-size:0.78rem; color:var(--text-muted);">Video preview and style controls are ready to use while cues load.</span>
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="nle-cue-drawer-head">
+                                <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                                    <strong data-tooltip="Browse every line of dialogue in the selected subtitle track — click any line to jump straight to that moment"><Icon Name="captions" Size="15" /> Dialogue Cue Navigator</strong>
+                                    <span class="tag tag-info">@cueList.Count shown · @CuesInsideCutCount in cut / @_loadedCues.Count total</span>
+                                    <label class="checkbox-row" style="font-size:0.78rem; color:var(--text-secondary);" data-tooltip="Filter the list to show only dialogue lines within 25 seconds of your current IN–OUT cut range">
+                                        <input type="checkbox" @bind="_onlyShowCuesNearCut" />
+                                        <span>Only near cut</span>
+                                    </label>
+                                </div>
+                                <input class="input"
+                                       type="search"
+                                       style="width:230px; padding:0.32rem 0.65rem; font-size:0.8rem;"
+                                       placeholder="Search all @_loadedCues.Count lines..."
+                                       data-tooltip="Search for any word or quote across the entire subtitle track to find the exact scene you want to cut"
+                                       @bind="_cueSearch"
+                                       @bind:event="oninput" />
+                            </div>
+
+                            <div class="nle-cue-list">
+                                <Virtualize Items="@cueList" Context="cue" OverscanCount="15" ItemSize="36">
+                                    @{
+                                        var adjStart = Math.Max(0, cue.StartSeconds + _subtitleOffsetMs / 1000.0);
+                                        var adjEnd = Math.Max(adjStart + 0.1, cue.EndSeconds + _subtitleOffsetMs / 1000.0);
+                                        var inCut = adjEnd >= _inSeconds && adjStart <= _outSeconds;
+                                        var isAr = AssSubtitleGenerator.ContainsArabic(cue.Text);
+                                    }
+                                    <div class="nle-cue-row @(inCut ? "in-cut" : "")" @key="cue.Index">
+                                        <button type="button" class="nle-cue-time" data-tooltip="Jump the video player directly to this line and play" @onclick="() => SeekToSecondsAsync(adjStart, true)">
+                                            @AssSubtitleGenerator.FormatTimecode(adjStart)
+                                        </button>
+                                        <div class="nle-cue-text" dir="@(isAr ? "rtl" : "ltr")" data-tooltip="Click to seek to this dialogue line" @onclick="() => SeekToSecondsAsync(adjStart, true)">
+                                            @cue.Text
+                                        </div>
+                                        <div class="nle-cue-snap-btns">
+                                            <button type="button" class="nle-snap-btn nle-snap-in" data-tooltip="Snap Cut Start (IN) directly to the beginning of this dialogue line" @onclick="() => SetInFromCueAsync(adjStart)">[ In</button>
+                                            <button type="button" class="nle-snap-btn nle-snap-out" data-tooltip="Snap Cut End (OUT) directly to the end of this dialogue line (+0.25s tail)" @onclick="() => SetOutFromCueAsync(adjEnd)">Out ]</button>
+                                        </div>
+                                    </div>
+                                </Virtualize>
+                            </div>
+                        }
                     </div>
                 }
             </div>
@@ -1401,10 +1424,17 @@
     private AppSettings _appSettings = new();
     private bool _loading = true;
     private bool _switchingMovie;
+    private int _switchingMovieId;
     private bool _loadingSubtitleTrack;
     private bool _jsNeedsInit;
     private bool _jsNeedsStyleSync;
+    private bool _jsNeedsCueSync;
     private bool _disposed;
+    private int _movieLoadGeneration;
+    private int _jsInitializedGeneration;
+    private int? _lastAppliedQueryMovieId;
+    private bool _userTouchedTimeline;
+    private CancellationTokenSource? _subtitleLoadCts;
 
     private List<Movie> _allMovies = [];
     private Movie? _selectedMovie;
@@ -1602,10 +1632,24 @@
 
         if (QueryMovieId is > 0 && _allMovies.Any(m => m.Id == QueryMovieId.Value))
         {
+            _lastAppliedQueryMovieId = QueryMovieId.Value;
             await LoadMovieAsync(QueryMovieId.Value);
         }
 
         _loading = false;
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (!_loading &&
+            QueryMovieId is > 0 &&
+            QueryMovieId != _lastAppliedQueryMovieId &&
+            QueryMovieId != _selectedMovieId &&
+            _allMovies.Any(m => m.Id == QueryMovieId.Value))
+        {
+            _lastAppliedQueryMovieId = QueryMovieId.Value;
+            await LoadMovieAsync(QueryMovieId.Value, isMovieSwitch: _selectedMovieId > 0);
+        }
     }
 
     private void ResetStudioStateToDefaults()
@@ -1684,18 +1728,32 @@
         _lastCompletedClipFileName = null;
     }
 
+    private void CancelInFlightSubtitleLoad()
+    {
+        var prev = Interlocked.Exchange(ref _subtitleLoadCts, null);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            try { prev.Dispose(); } catch { }
+        }
+    }
+
     private async Task StartFromScratchAsync()
     {
-        var previousMovieId = _selectedMovieId;
+        CancelInFlightSubtitleLoad();
+        _movieLoadGeneration++;
+        _jsInitializedGeneration = 0;
 
-        try
-        {
-            await JS.InvokeVoidAsync("sceneCutterStudio.destroy");
-        }
-        catch { }
+        var previousMovieId = _selectedMovieId;
 
         if (previousMovieId > 0)
         {
+            try
+            {
+                await JS.InvokeVoidAsync("sceneCutterStudio.destroy");
+            }
+            catch { }
+
             try
             {
                 await MediaStreamRegistry.ReleaseMovieStreamsAsync(previousMovieId);
@@ -1707,8 +1765,12 @@
         _selectedMovie = null;
         _jsNeedsInit = false;
         _jsNeedsStyleSync = false;
+        _jsNeedsCueSync = false;
         _loadingSubtitleTrack = false;
         _switchingMovie = false;
+        _switchingMovieId = 0;
+        _lastAppliedQueryMovieId = null;
+        _userTouchedTimeline = false;
 
         _appSettings = await SettingsService.GetAppSettingsAsync();
         ResetStudioStateToDefaults();
@@ -1755,13 +1817,20 @@
 
     private async Task LoadMovieAsync(int movieId, bool isMovieSwitch = false)
     {
+        if (_switchingMovie && _switchingMovieId == movieId)
+            return;
+
+        CancelInFlightSubtitleLoad();
+        var generation = ++_movieLoadGeneration;
         var previousMovieId = _selectedMovieId;
 
+        _switchingMovie = true;
+        _switchingMovieId = movieId;
         if (isMovieSwitch)
-        {
-            _switchingMovie = true;
             StateHasChanged();
 
+        if (isMovieSwitch && previousMovieId > 0)
+        {
             // Immediately stop the previous video player & kill any active server FFmpeg preview stream
             try
             {
@@ -1769,26 +1838,36 @@
             }
             catch { }
 
-            if (previousMovieId > 0)
+            try
             {
-                try
-                {
-                    await MediaStreamRegistry.ReleaseMovieStreamsAsync(previousMovieId);
-                }
-                catch { }
+                await MediaStreamRegistry.ReleaseMovieStreamsAsync(previousMovieId);
             }
+            catch { }
         }
 
+        MovieSubtitleTrack? chosenSub = null;
         try
         {
+            var detail = await MovieQueries.GetMovieDetailAsync(movieId);
+            if (_disposed || generation != _movieLoadGeneration)
+                return;
+
+            if (detail is null)
+            {
+                _statusMessage = "Selected movie could not be found in the library. Try refreshing the page.";
+                _statusError = true;
+                return;
+            }
+
             _selectedMovieId = movieId;
-            _selectedMovie = await MovieQueries.GetMovieDetailAsync(movieId);
+            _selectedMovie = detail;
 
             // Reset all movie-specific studio state cleanly
             _statusMessage = null;
             _statusError = false;
             _lastCompletedClipFileName = null;
             _loadedCues = [];
+            _loadingSubtitleTrack = false;
             _subtitleOffsetMs = 0;
             _timelineZoom = 1;
             _timelinePan = 0;
@@ -1797,8 +1876,7 @@
             _samplePreviewMode = "auto";
             _playbackRateStr = "1";
             _loopRegion = true;
-
-            if (_selectedMovie is null) return;
+            _userTouchedTimeline = false;
 
             // Disable poster outro automatically if the newly selected movie has no embedded cover
             if (!_selectedMovie.HasEmbeddedCover)
@@ -1816,7 +1894,6 @@
 
             // Pick default text-burnable subtitle track: Settings preferred language (or "none") first, else movie's default subtitle
             var prefSubLang = (_appSettings.SceneCutterDefaultSubtitleLanguageCode ?? string.Empty).Trim();
-            MovieSubtitleTrack? chosenSub = null;
             if (!string.Equals(prefSubLang, "none", StringComparison.OrdinalIgnoreCase))
             {
                 var burnableSubs = _selectedMovie.SubtitleTracks
@@ -1838,17 +1915,15 @@
 
             _selectedSubtitleTrackId = chosenSub?.Id;
 
-            if (_selectedSubtitleTrackId is > 0)
+            if (chosenSub is not null)
             {
-                _loadedCues = await SceneCutterService.GetSubtitleCuesAsync(_selectedSubtitleTrackId.Value);
-
-                // Only auto-switch templates by language when user left Default Subtitle Style on "Auto" in Settings
+                // Apply language-based template immediately using DB metadata (no need to wait for FFmpeg extraction)
                 var hasExplicitDefaultTemplate = _appSettings.SceneCutterDefaultSubtitleTemplateId is > 0 &&
                                                  _templates.Any(t => t.Id == _appSettings.SceneCutterDefaultSubtitleTemplateId.Value);
 
                 if (!hasExplicitDefaultTemplate)
                 {
-                    if (chosenSub is not null && chosenSub.LanguageCode.Equals("ar", StringComparison.OrdinalIgnoreCase))
+                    if (chosenSub.LanguageCode.Equals("ar", StringComparison.OrdinalIgnoreCase))
                     {
                         var arTpl = _templates.FirstOrDefault(t => t.Name.Contains("Arabic", StringComparison.OrdinalIgnoreCase));
                         if (arTpl is not null)
@@ -1866,17 +1941,9 @@
                 }
             }
 
-            // Pick a smart initial 30s cut window anchored on dialogue when available
+            // Set an immediate initial 30s cut window so the studio opens right away without blocking on FFmpeg subtitle demux
             var dur = MovieDuration;
-            if (_loadedCues.Count > 5)
-            {
-                var anchor = _loadedCues[Math.Min(5, _loadedCues.Count - 1)];
-                _inSeconds = Math.Max(0, Math.Floor(anchor.StartSeconds));
-            }
-            else
-            {
-                _inSeconds = dur > 120 ? 60 : 0;
-            }
+            _inSeconds = dur > 120 ? 60 : 0;
             _outSeconds = Math.Min(dur, _inSeconds + Math.Min(30, Math.Max(5, dur - _inSeconds)));
             _playheadSeconds = _inSeconds;
             SyncTimecodeTextboxes();
@@ -1893,10 +1960,114 @@
             }
 
             _jsNeedsInit = true;
+            _loadingSubtitleTrack = chosenSub is not null;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:SceneCutter] Failed to load movie #{MovieId}", movieId);
+            _statusMessage = $"Could not open movie: {ex.Message}";
+            _statusError = true;
         }
         finally
         {
-            _switchingMovie = false;
+            if (generation == _movieLoadGeneration)
+            {
+                _switchingMovie = false;
+                _switchingMovieId = 0;
+            }
+        }
+
+        // Load/extract subtitle cues asynchronously AFTER the studio renders so large 4K MKVs never freeze movie card clicks
+        if (chosenSub is not null && !_disposed && generation == _movieLoadGeneration)
+        {
+            _ = LoadSubtitleCuesInBackgroundAsync(chosenSub, generation, allowInitialAnchor: true);
+        }
+    }
+
+    private async Task LoadSubtitleCuesInBackgroundAsync(MovieSubtitleTrack track, int movieGeneration, bool allowInitialAnchor)
+    {
+        CancelInFlightSubtitleLoad();
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        _subtitleLoadCts = cts;
+        var startedAt = DateTime.UtcNow;
+
+        try
+        {
+            var cues = await SceneCutterService.GetSubtitleCuesAsync(track.Id, cts.Token);
+            if (_disposed || cts.IsCancellationRequested || movieGeneration != _movieLoadGeneration || _selectedSubtitleTrackId != track.Id)
+                return;
+
+            await InvokeAsync(async () =>
+            {
+                if (_disposed || movieGeneration != _movieLoadGeneration || _selectedSubtitleTrackId != track.Id)
+                    return;
+
+                _loadedCues = cues;
+                _loadingSubtitleTrack = false;
+
+                // If cues arrived quickly and the user hasn't started scrubbing/adjusting IN-OUT yet, anchor the initial cut on dialogue
+                var elapsedMs = (DateTime.UtcNow - startedAt).TotalMilliseconds;
+                var snappedRange = false;
+                if (allowInitialAnchor && !_userTouchedTimeline && elapsedMs < 2000 && cues.Count > 5)
+                {
+                    var dur = MovieDuration;
+                    var anchor = cues[Math.Min(5, cues.Count - 1)];
+                    _inSeconds = Math.Max(0, Math.Floor(anchor.StartSeconds));
+                    _outSeconds = Math.Min(dur, _inSeconds + Math.Min(30, Math.Max(5, dur - _inSeconds)));
+                    _playheadSeconds = _inSeconds;
+                    SyncTimecodeTextboxes();
+                    UpdateDefaultOutputFileName();
+                    snappedRange = true;
+                }
+
+                StateHasChanged();
+
+                if (_jsInitializedGeneration == movieGeneration)
+                {
+                    _jsNeedsCueSync = false;
+                    if (snappedRange)
+                    {
+                        await SafeJsInvokeAsync("sceneCutterStudio.setRange", _inSeconds, _outSeconds);
+                        await SafeJsInvokeAsync("sceneCutterStudio.seekTo", _inSeconds, false);
+                    }
+
+                    await SafeJsInvokeAsync(
+                        "sceneCutterStudio.setCues",
+                        _loadedCues,
+                        true,
+                        _subtitleOffsetMs,
+                        track.LanguageCode ?? "",
+                        $"Subtitle: {track.LanguageName} ({_loadedCues.Count} cues)");
+                }
+                else
+                {
+                    // Cues arrived while sceneCutterStudio.init is pending/in-flight; sync right after init completes
+                    _jsNeedsCueSync = true;
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when user switches movies or picks another subtitle track
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "[UI:SceneCutter] Background subtitle load failed for track #{TrackId}", track.Id);
+            if (!_disposed && movieGeneration == _movieLoadGeneration && _selectedSubtitleTrackId == track.Id)
+            {
+                try
+                {
+                    await InvokeAsync(() =>
+                    {
+                        if (!_disposed && movieGeneration == _movieLoadGeneration)
+                        {
+                            _loadingSubtitleTrack = false;
+                            StateHasChanged();
+                        }
+                    });
+                }
+                catch { }
+            }
         }
     }
 
@@ -1936,7 +2107,28 @@
             fonts = _fonts.Where(f => f.IsCustomUploaded).Select(f => new { name = f.Name, isCustomUploaded = f.IsCustomUploaded, fileName = f.FileName })
         };
 
+        var initGen = _movieLoadGeneration;
+        _jsNeedsCueSync = false;
         await SafeJsInvokeAsync("sceneCutterStudio.init", config, _dotNetRef);
+        if (!_disposed && initGen == _movieLoadGeneration)
+        {
+            _jsInitializedGeneration = initGen;
+            if (_jsNeedsCueSync)
+            {
+                _jsNeedsCueSync = false;
+                var latestTrack = _selectedSubtitleTrackId is > 0
+                    ? _selectedMovie?.SubtitleTracks.FirstOrDefault(s => s.Id == _selectedSubtitleTrackId.Value)
+                    : null;
+                await SafeJsInvokeAsync("sceneCutterStudio.setRange", _inSeconds, _outSeconds);
+                await SafeJsInvokeAsync(
+                    "sceneCutterStudio.setCues",
+                    _loadedCues,
+                    latestTrack is not null,
+                    _subtitleOffsetMs,
+                    latestTrack?.LanguageCode ?? "",
+                    latestTrack is not null ? $"Subtitle: {latestTrack.LanguageName} ({_loadedCues.Count} cues)" : null);
+            }
+        }
     }
 
     private async Task SafeJsInvokeAsync(string identifier, params object?[] args)
@@ -2001,6 +2193,7 @@
 
     private async Task PushRangeToJsAsync()
     {
+        _userTouchedTimeline = true;
         SyncTimecodeTextboxes();
         UpdateDefaultOutputFileName();
         await SafeJsInvokeAsync("sceneCutterStudio.setRange", _inSeconds, _outSeconds);
@@ -2009,6 +2202,7 @@
     [JSInvokable]
     public void OnTimelineRangeChanged(double inSec, double outSec, double playheadSec)
     {
+        _userTouchedTimeline = true;
         _inSeconds = Math.Clamp(inSec, 0, Math.Max(0, MovieDuration - 0.5));
         _outSeconds = Math.Clamp(outSec, _inSeconds + 0.5, MovieDuration);
         _playheadSeconds = playheadSec;
@@ -2020,6 +2214,8 @@
     [JSInvokable]
     public void OnPlayheadUpdated(double playheadSec)
     {
+        if (Math.Abs(playheadSec - _playheadSeconds) > 0.25)
+            _userTouchedTimeline = true;
         _playheadSeconds = playheadSec;
         StateHasChanged();
     }
@@ -2202,6 +2398,8 @@
 
     private async Task SelectSubtitleTrackAsync(int? subtitleTrackId)
     {
+        CancelInFlightSubtitleLoad();
+
         _selectedSubtitleTrackId = subtitleTrackId;
         _subtitleOffsetMs = 0;
         _samplePreviewMode = "auto";
@@ -2210,37 +2408,38 @@
             ? _selectedMovie?.SubtitleTracks.FirstOrDefault(s => s.Id == subtitleTrackId.Value)
             : null;
 
-        if (subtitleTrackId is > 0)
-        {
-            _loadingSubtitleTrack = true;
-            StateHasChanged();
-            try
-            {
-                _loadedCues = await SceneCutterService.GetSubtitleCuesAsync(subtitleTrackId.Value);
-            }
-            finally
-            {
-                _loadingSubtitleTrack = false;
-            }
-        }
-        else
+        if (track is null)
         {
             _loadedCues = [];
+            _loadingSubtitleTrack = false;
+
+            await SafeJsInvokeAsync(
+                "sceneCutterStudio.setCues",
+                _loadedCues,
+                false,
+                _subtitleOffsetMs,
+                "",
+                "Subtitle: Off (Clean Video)");
+
+            await PushStyleToJsAsync();
+            return;
         }
 
-        var toast = track is null
-            ? "Subtitle: Off (Clean Video)"
-            : $"Subtitle: {track.LanguageName} ({_loadedCues.Count} cues)";
+        _loadedCues = [];
+        _loadingSubtitleTrack = true;
+        StateHasChanged();
 
         await SafeJsInvokeAsync(
             "sceneCutterStudio.setCues",
             _loadedCues,
-            subtitleTrackId is > 0,
+            true,
             _subtitleOffsetMs,
-            track?.LanguageCode ?? "",
-            toast);
+            track.LanguageCode ?? "",
+            $"Loading {track.LanguageName} subtitle...");
 
         await PushStyleToJsAsync();
+
+        _ = LoadSubtitleCuesInBackgroundAsync(track, _movieLoadGeneration, allowInitialAnchor: false);
     }
 
     private async Task AdjustOffsetAsync(int deltaMs) => await SetOffsetAsync(_subtitleOffsetMs + deltaMs);
@@ -2798,6 +2997,7 @@
     public async ValueTask DisposeAsync()
     {
         _disposed = true;
+        CancelInFlightSubtitleLoad();
         ProgressNotifier.OnProgress -= HandleJobProgress;
         try
         {
