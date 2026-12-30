@@ -167,9 +167,19 @@ public class SceneCutterTests
         Assert.Contains("libx264", args);
         Assert.Contains("+faststart", args);
 
+        // Verify inherited chapters & source metadata are stripped and clean clip title + seekability flags are applied
+        Assert.Equal("-1", args[args.IndexOf("-map_metadata") + 1]);
+        Assert.Equal("-1", args[args.IndexOf("-map_metadata:s") + 1]);
+        Assert.Equal("-1", args[args.IndexOf("-map_chapters") + 1]);
+        Assert.Equal("title=Dune Scene", args[args.IndexOf("-metadata") + 1]);
+        Assert.Equal("48", args[args.IndexOf("-g") + 1]);
+        Assert.Equal("make_zero", args[args.IndexOf("-avoid_negative_ts") + 1]);
+        Assert.Equal("34.5", args[args.LastIndexOf("-t") + 1]);
+
         var vfIndex = args.IndexOf("-vf");
         Assert.True(vfIndex >= 0);
         var vf = args[vfIndex + 1];
+        Assert.StartsWith("setpts=PTS-STARTPTS,", vf);
         Assert.Contains("ass=filename='/data/tmp/burn_1.ass':fontsdir='/data/fonts'", vf);
         Assert.Contains("fade=t=in:st=0:d=0.5", vf);
         Assert.Contains("fade=t=out:st=34:d=0.5", vf);
@@ -177,10 +187,11 @@ public class SceneCutterTests
         var afIndex = args.IndexOf("-af");
         Assert.True(afIndex >= 0);
         var af = args[afIndex + 1];
+        Assert.StartsWith("asetpts=PTS-STARTPTS,", af);
         Assert.Contains("loudnorm=", af);
         Assert.Contains("afade=t=in:st=0:d=0.5", af);
 
-        // Verify 9:16 Blur Fill uses filter_complex with boxblur & overlay + ASS burn-in
+        // Verify 9:16 Blur Fill uses filter_complex with boxblur & overlay + ASS burn-in + zero-based PTS
         var verticalReq = req with { AspectRatio = SceneAspectRatio.Vertical9x16Blur };
         var (vw, vh) = SceneCutterService.ComputeOutputDimensions(1920, 1080, TranscodeResolution.Original, SceneAspectRatio.Vertical9x16Blur);
         Assert.Equal((1080, 1920), (vw, vh));
@@ -196,9 +207,12 @@ public class SceneCutterTests
         var fcIndex = vArgs.IndexOf("-filter_complex");
         Assert.True(fcIndex >= 0);
         var fc = vArgs[fcIndex + 1];
+        Assert.Contains("[0:v:0]setpts=PTS-STARTPTS,split=2[bg][fg]", fc);
         Assert.Contains("boxblur=24:6", fc);
         Assert.Contains("ass=filename='/data/tmp/burn_2.ass'", fc);
         Assert.Contains("[vout]", vArgs);
+        Assert.Equal("-1", vArgs[vArgs.IndexOf("-map_chapters") + 1]);
+        Assert.Equal("-1", vArgs[vArgs.IndexOf("-map_metadata") + 1]);
     }
 
     [Fact]
@@ -439,6 +453,77 @@ public class SceneCutterTests
         {
             if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
         }
+    }
+
+    [Fact]
+    public void SceneCutterService_BuildsPosterOutroFilterComplexForFadeInAndOutAndCrossfade()
+    {
+        var baseReq = new SceneCutRequest(
+            MovieId: 7,
+            MovieTitle: "Interstellar",
+            SourceMediaPath: "/movies/Interstellar.mkv",
+            SourceVideoCodec: "h264",
+            SourceWidth: 1920,
+            SourceHeight: 1080,
+            StartSeconds: 300,
+            EndSeconds: 330,
+            AudioTrackOrder: 0,
+            SubtitleTrackId: 4,
+            SubtitleOffsetMs: 0,
+            SubtitleStyle: new SubtitleStyleTemplate(),
+            OutputFileName: "Interstellar_Clip",
+            OutputFormat: SceneOutputFormat.Mp4,
+            AspectRatio: SceneAspectRatio.Original,
+            TargetResolution: TranscodeResolution.P1080,
+            VideoCodec: TranscodeVideoCodec.H264Cpu,
+            QualityValue: 20,
+            Preset: "medium",
+            FadeDurationSeconds: 0.5,
+            NormalizeAudio: false,
+            SaveLocation: SceneSaveLocation.MovieFolder,
+            AppendEmbeddedPosterOutro: true,
+            EmbeddedPosterPath: "/data/posters/movie_7_embedded.jpg",
+            PosterOutroDurationSeconds: 4.0,
+            PosterOutroFade: PosterOutroFadeEffect.FadeInAndOut,
+            PosterOutroFadeSeconds: 0.8);
+
+        var fadeArgs = SceneCutterService.BuildCutArguments(
+            baseReq,
+            assSubtitlePath: "/data/tmp/burn.ass",
+            fontsDirectory: null,
+            outputPath: "/movies/Interstellar_Clip.mp4",
+            outWidth: 1920,
+            outHeight: 1080);
+
+        Assert.Contains("-loop", fadeArgs);
+        Assert.Contains("/data/posters/movie_7_embedded.jpg", fadeArgs);
+        Assert.Contains("anullsrc=channel_layout=stereo:sample_rate=48000", fadeArgs);
+        var fcIdx = fadeArgs.IndexOf("-filter_complex");
+        Assert.True(fcIdx >= 0);
+        var fc = fadeArgs[fcIdx + 1];
+        Assert.Contains("boxblur=28:8", fc);
+        Assert.Contains("fade=t=in:st=0:d=0.8", fc);
+        Assert.Contains("fade=t=out:st=3.2:d=0.8", fc);
+        Assert.Contains("[vscene][vposter]concat=n=2:v=1:a=0", fc);
+        Assert.Contains("[ascene][aposter]concat=n=2:v=0:a=1[aout]", fc);
+        Assert.Equal("-1", fadeArgs[fadeArgs.IndexOf("-map_chapters") + 1]);
+        Assert.Equal("title=Interstellar Clip", fadeArgs[fadeArgs.IndexOf("-metadata") + 1]);
+        Assert.Equal("34", fadeArgs[fadeArgs.LastIndexOf("-t") + 1]);
+
+        // Verify CrossfadeFromScene uses xfade transition
+        var xfadeReq = baseReq with { PosterOutroFade = PosterOutroFadeEffect.CrossfadeFromScene, PosterOutroFadeSeconds = 1.0 };
+        var xfadeArgs = SceneCutterService.BuildCutArguments(
+            xfadeReq,
+            assSubtitlePath: "/data/tmp/burn.ass",
+            fontsDirectory: null,
+            outputPath: "/movies/Interstellar_Clip.mp4",
+            outWidth: 1920,
+            outHeight: 1080);
+
+        var xfc = xfadeArgs[xfadeArgs.IndexOf("-filter_complex") + 1];
+        Assert.Contains("[vscene][vposter]xfade=transition=fade:duration=1:offset=29", xfc);
+        Assert.Contains("afade=t=out:st=29.5:d=0.5", xfc);
+        Assert.Equal("33", xfadeArgs[xfadeArgs.LastIndexOf("-t") + 1]);
     }
 
     private sealed class StubMediaInspector : MovieInfo.Core.Interfaces.IMediaInspector

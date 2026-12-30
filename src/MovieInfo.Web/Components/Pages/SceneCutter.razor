@@ -466,16 +466,14 @@
                             <div class="nle-dim-left"></div>
                             <div class="nle-dim-right"></div>
 
-                            <!-- Active Cut Selection Band (Shift+Drag or top grip slides entire cut window) -->
-                            <div class="nle-selection-band">
-                                <div class="nle-selection-grip" data-tooltip="Drag this top bar (or hold Shift and drag) to slide the entire cut window without changing its duration"></div>
-                            </div>
+                            <!-- Active Cut Selection Band (visual-only indicator; timeline click/drag always moves blue playhead) -->
+                            <div class="nle-selection-band"></div>
 
-                            <!-- Draggable In & Out Trim Handles -->
-                            <div class="nle-trim-handle nle-handle-in" data-tooltip="Drag left or right to adjust where the cut scene begins (IN point)">
+                            <!-- Visual-Only IN & OUT Cut Markers (adjusted via Set In/Out buttons, sliders, textboxes, or cue snap) -->
+                            <div class="nle-trim-handle nle-handle-in">
                                 <span class="nle-handle-tag">IN</span>
                             </div>
-                            <div class="nle-trim-handle nle-handle-out" data-tooltip="Drag left or right to adjust where the cut scene ends (OUT point)">
+                            <div class="nle-trim-handle nle-handle-out">
                                 <span class="nle-handle-tag">OUT</span>
                             </div>
 
@@ -1181,10 +1179,106 @@
                                 <span>Normalize audio loudness (EBU R128 broadcast level)</span>
                             </label>
 
+                            <!-- Embedded Movie Poster Outro Card -->
+                            <div class="nle-poster-outro-box">
+                                <div class="nle-poster-outro-head">
+                                    @if (_selectedMovie.HasEmbeddedCover)
+                                    {
+                                        var posterBust = _selectedMovie.PosterUpdatedAtUtc?.Ticks ?? _selectedMovie.LastScannedAtUtc.Ticks;
+                                        <img class="nle-poster-mini" src="/api/posters/@_selectedMovie.Id?v=@posterBust" alt="Embedded Poster" />
+                                    }
+                                    else
+                                    {
+                                        <div class="nle-poster-mini nle-poster-mini-empty">
+                                            <Icon Name="image" Size="16" />
+                                        </div>
+                                    }
+
+                                    <div style="flex:1; min-width:0;">
+                                        <label class="checkbox-row"
+                                               data-tooltip="@(_selectedMovie.HasEmbeddedCover ? "Append a cinema end-card featuring this movie's embedded poster over a blurred backdrop at the end of the exported video" : "This movie does not have an embedded cover inside its file yet — embed a poster on the Movie Info page first")">
+                                            <input type="checkbox"
+                                                   disabled="@(!_selectedMovie.HasEmbeddedCover)"
+                                                   checked="@(_appendEmbeddedPosterOutro && _selectedMovie.HasEmbeddedCover)"
+                                                   @onchange="OnPosterOutroToggleChangedAsync" />
+                                            <strong>Append Embedded Poster Outro</strong>
+                                        </label>
+                                        @if (_selectedMovie.HasEmbeddedCover)
+                                        {
+                                            <div class="form-hint" style="margin-top:0.15rem;">Adds the embedded movie poster centered over a blurred backdrop at the end of the clip.</div>
+                                        }
+                                        else
+                                        {
+                                            <div class="form-hint" style="margin-top:0.15rem; color:#fcd34d;">
+                                                No embedded poster in file — <a href="/movies/@_selectedMovie.Id" style="text-decoration:underline;">embed cover on Movie Info</a> to enable.
+                                            </div>
+                                        }
+                                    </div>
+                                </div>
+
+                                @if (_appendEmbeddedPosterOutro && _selectedMovie.HasEmbeddedCover)
+                                {
+                                    <div class="nle-poster-outro-controls">
+                                        <div class="nle-control-row">
+                                            <label>Poster Display Duration (<strong>@_posterOutroDurationSeconds.ToString("0.0") s</strong>)</label>
+                                            <div style="display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
+                                                <input type="range"
+                                                       min="1" max="10" step="0.5"
+                                                       style="flex:1; min-width:110px; accent-color:var(--accent);"
+                                                       data-tooltip="How many seconds the embedded movie poster stays on screen at the end of the video"
+                                                       value="@_posterOutroDurationSeconds.ToString("0.0", CultureInfo.InvariantCulture)"
+                                                       @oninput="OnPosterOutroDurationInput" />
+                                                <input class="input nle-num-input"
+                                                       type="number" min="0.5" max="15" step="0.5"
+                                                       data-tooltip="Type exact poster outro duration in seconds (0.5–15)"
+                                                       value="@_posterOutroDurationSeconds.ToString("0.0", CultureInfo.InvariantCulture)"
+                                                       @oninput="OnPosterOutroDurationInput" />
+                                                <button type="button" class="nle-chip-btn @(_posterOutroDurationSeconds == 2.0 ? "active" : "")" data-tooltip="Show poster for 2 seconds" @onclick="() => SetPosterOutroDuration(2.0)">2s</button>
+                                                <button type="button" class="nle-chip-btn @(_posterOutroDurationSeconds == 3.0 ? "active" : "")" data-tooltip="Show poster for 3 seconds" @onclick="() => SetPosterOutroDuration(3.0)">3s</button>
+                                                <button type="button" class="nle-chip-btn @(_posterOutroDurationSeconds == 5.0 ? "active" : "")" data-tooltip="Show poster for 5 seconds" @onclick="() => SetPosterOutroDuration(5.0)">5s</button>
+                                            </div>
+                                        </div>
+
+                                        <div class="nle-two-col">
+                                            <div class="form-field" style="margin-bottom:0;">
+                                                <label>Poster Fade Effect</label>
+                                                <select class="select"
+                                                        value="@_posterOutroFade"
+                                                        data-tooltip="Choose how the poster outro transitions in and out at the end of the scene"
+                                                        @onchange="OnPosterOutroFadeChanged">
+                                                    <option value="@PosterOutroFadeEffect.FadeInAndOut">Fade In &amp; Fade Out</option>
+                                                    <option value="@PosterOutroFadeEffect.CrossfadeFromScene">Crossfade from Scene &rarr; Poster</option>
+                                                    <option value="@PosterOutroFadeEffect.FadeInOnly">Fade In Only</option>
+                                                    <option value="@PosterOutroFadeEffect.FadeOutOnly">Fade Out Only</option>
+                                                    <option value="@PosterOutroFadeEffect.None">None (Hard Cut)</option>
+                                                </select>
+                                            </div>
+
+                                            @if (_posterOutroFade != PosterOutroFadeEffect.None)
+                                            {
+                                                <div class="form-field" style="margin-bottom:0;">
+                                                    <label>Fade Speed (<strong>@_posterOutroFadeSeconds.ToString("0.0") s</strong>)</label>
+                                                    <input type="range"
+                                                           min="0.2" max="2.5" step="0.1"
+                                                           style="width:100%; margin-top:0.45rem; accent-color:var(--accent);"
+                                                           data-tooltip="Duration of the poster fade-in, fade-out, or scene-to-poster crossfade transition"
+                                                           value="@_posterOutroFadeSeconds.ToString("0.0", CultureInfo.InvariantCulture)"
+                                                           @oninput="OnPosterOutroFadeSpeedInput" />
+                                                </div>
+                                            }
+                                        </div>
+                                    </div>
+                                }
+                            </div>
+
                             <div class="nle-export-summary">
                                 <div><span>Scene Range:</span> <strong>@AssSubtitleGenerator.FormatTimecode(_inSeconds) &rarr; @AssSubtitleGenerator.FormatTimecode(_outSeconds) (@FormatClipDuration(_outSeconds - _inSeconds))</strong></div>
                                 <div><span>Audio:</span> <strong>@SelectedAudioLabel</strong></div>
                                 <div><span>Subtitle Burn-In:</span> <strong>@(_selectedSubtitleTrackId is > 0 ? $"{SelectedSubtitleLabel} ({_style.FontFamily} {_style.FontSize}px · {_style.BackgroundStyle})" : "Disabled (Clean Video)")</strong></div>
+                                @if (_appendEmbeddedPosterOutro && _selectedMovie.HasEmbeddedCover)
+                                {
+                                    <div><span>Poster Outro:</span> <strong>Embedded Cover · @_posterOutroDurationSeconds.ToString("0.0")s · @FormatPosterFadeLabel(_posterOutroFade)@(_posterOutroFade != PosterOutroFadeEffect.None ? $" ({_posterOutroFadeSeconds:0.0}s)" : "")</strong></div>
+                                }
                             </div>
 
                             <button type="button"
@@ -1365,6 +1459,10 @@
     private double _fadeDurationSeconds;
     private string _fadeDurationStr = "0";
     private bool _normalizeAudio;
+    private bool _appendEmbeddedPosterOutro;
+    private double _posterOutroDurationSeconds = 3.0;
+    private PosterOutroFadeEffect _posterOutroFade = PosterOutroFadeEffect.FadeInAndOut;
+    private double _posterOutroFadeSeconds = 0.6;
     private SceneSaveLocation _saveLocation = SceneSaveLocation.MovieFolder;
 
     // Render status
@@ -1425,7 +1523,8 @@
                 _ => ""
             };
             var fadeTag = _fadeDurationSeconds > 0.05 ? $" · Fade {_fadeDurationSeconds:0.#}s" : "";
-            return $"{ow}×{oh}{arTag} · {_outputFormat.ToString().ToUpperInvariant()}{fadeTag}";
+            var posterTag = _appendEmbeddedPosterOutro && _selectedMovie.HasEmbeddedCover ? $" · +Poster {_posterOutroDurationSeconds:0.#}s" : "";
+            return $"{ow}×{oh}{arTag} · {_outputFormat.ToString().ToUpperInvariant()}{fadeTag}{posterTag}";
         }
     }
 
@@ -1571,6 +1670,10 @@
         _fadeDurationSeconds = 0;
         _fadeDurationStr = "0";
         _normalizeAudio = false;
+        _appendEmbeddedPosterOutro = false;
+        _posterOutroDurationSeconds = 3.0;
+        _posterOutroFade = PosterOutroFadeEffect.FadeInAndOut;
+        _posterOutroFadeSeconds = 0.6;
         // Use configured default output directory when set in Settings; otherwise save alongside the movie
         _saveLocation = !string.IsNullOrWhiteSpace(_appSettings.SceneCutterOutputDirectory)
             ? SceneSaveLocation.ConfiguredOutputDirectory
@@ -1696,6 +1799,10 @@
             _loopRegion = true;
 
             if (_selectedMovie is null) return;
+
+            // Disable poster outro automatically if the newly selected movie has no embedded cover
+            if (!_selectedMovie.HasEmbeddedCover)
+                _appendEmbeddedPosterOutro = false;
 
             // Pick default audio track: Settings preferred language first, else movie's default track, else first track
             var prefAudioLang = (_appSettings.SceneCutterDefaultAudioLanguageCode ?? string.Empty).Trim();
@@ -2434,6 +2541,54 @@
         await PushStyleToJsAsync(_fadeDurationSeconds > 0 ? $"Fade In/Out: {_fadeDurationSeconds:0.#}s" : "Fade: Off");
     }
 
+    private async Task OnPosterOutroToggleChangedAsync(ChangeEventArgs e)
+    {
+        var enabled = e.Value is bool b ? b : string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        _appendEmbeddedPosterOutro = enabled && (_selectedMovie?.HasEmbeddedCover ?? false);
+        await SafeJsInvokeAsync("sceneCutterStudio.showToast",
+            _appendEmbeddedPosterOutro
+                ? $"Poster Outro: ON ({_posterOutroDurationSeconds:0.#}s · {FormatPosterFadeLabel(_posterOutroFade)})"
+                : "Poster Outro: OFF");
+    }
+
+    private void OnPosterOutroDurationInput(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sec))
+            SetPosterOutroDuration(sec);
+    }
+
+    private void SetPosterOutroDuration(double sec)
+    {
+        _posterOutroDurationSeconds = Math.Clamp(Math.Round(sec, 1), 0.5, 15.0);
+        var maxFade = Math.Max(0.2, Math.Round(_posterOutroDurationSeconds * 0.45, 1));
+        if (_posterOutroFadeSeconds > maxFade)
+            _posterOutroFadeSeconds = maxFade;
+    }
+
+    private void OnPosterOutroFadeChanged(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<PosterOutroFadeEffect>(e.Value?.ToString(), out var fade))
+            _posterOutroFade = fade;
+    }
+
+    private void OnPosterOutroFadeSpeedInput(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sec))
+        {
+            var maxFade = Math.Max(0.2, Math.Min(2.5, Math.Round(_posterOutroDurationSeconds * 0.45, 1)));
+            _posterOutroFadeSeconds = Math.Clamp(Math.Round(sec, 1), 0.2, maxFade);
+        }
+    }
+
+    private static string FormatPosterFadeLabel(PosterOutroFadeEffect fade) => fade switch
+    {
+        PosterOutroFadeEffect.FadeInOnly => "Fade In",
+        PosterOutroFadeEffect.FadeOutOnly => "Fade Out",
+        PosterOutroFadeEffect.FadeInAndOut => "Fade In & Out",
+        PosterOutroFadeEffect.CrossfadeFromScene => "Crossfade",
+        _ => "Hard Cut"
+    };
+
     // Export / Render Job
     private async Task QueueRenderClipAsync()
     {
@@ -2467,7 +2622,12 @@
                 FadeDurationSeconds: _fadeDurationSeconds,
                 NormalizeAudio: _normalizeAudio,
                 SaveLocation: _saveLocation,
-                ConfiguredOutputDirectory: _appSettings.SceneCutterOutputDirectory);
+                ConfiguredOutputDirectory: _appSettings.SceneCutterOutputDirectory,
+                AppendEmbeddedPosterOutro: _appendEmbeddedPosterOutro && _selectedMovie.HasEmbeddedCover,
+                EmbeddedPosterPath: _selectedMovie.HasEmbeddedCover ? _selectedMovie.EmbeddedPosterCachePath : null,
+                PosterOutroDurationSeconds: _posterOutroDurationSeconds,
+                PosterOutroFade: _posterOutroFade,
+                PosterOutroFadeSeconds: _posterOutroFadeSeconds);
 
             var jobId = Guid.NewGuid();
             var title = $"Cut Scene: {_selectedMovie.Title} ({FormatClipDuration(_outSeconds - _inSeconds)})";

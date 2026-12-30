@@ -2337,7 +2337,7 @@ a {
 
 .nle-selection-grip:active { cursor: grabbing; }
 
-/* Draggable IN & OUT Trim Handles */
+/* Visual-Only IN & OUT Cut Markers (click-through so cursor always scrubs the blue playhead freely) */
 .nle-trim-handle {
     position: absolute;
     top: 0;
@@ -2345,7 +2345,7 @@ a {
     width: 14px;
     transform: translateX(-50%);
     z-index: 6;
-    cursor: ew-resize;
+    pointer-events: none;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -3537,4 +3537,45 @@ a {
     align-items: center;
     gap: 0.45rem;
     flex-wrap: wrap;
+}
+
+/* Embedded Movie Poster Outro Card inside Scene Cutter Export Tab */
+.nle-poster-outro-box {
+    background: #0a0f1a;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0.7rem 0.78rem;
+    margin-bottom: 0.85rem;
+}
+
+.nle-poster-outro-head {
+    display: flex;
+    align-items: center;
+    gap: 0.68rem;
+}
+
+.nle-poster-mini {
+    width: 38px;
+    height: 56px;
+    border-radius: 5px;
+    object-fit: cover;
+    border: 1px solid var(--border-color);
+    flex-shrink: 0;
+    background: #121826;
+}
+
+.nle-poster-mini-empty {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+}
+
+.nle-poster-outro-controls {
+    margin-top: 0.7rem;
+    padding-top: 0.7rem;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
 }

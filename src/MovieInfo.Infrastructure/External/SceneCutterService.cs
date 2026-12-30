@@ -283,17 +283,31 @@ public class SceneCutterService(
             var finalOutputPath = GetUniquePath(plannedPath);
             tempOutputPath = Path.Combine(dataPaths.TempDirectory, $"cut_{Guid.NewGuid():N}{ext}");
 
+            var hasPosterOutro = request.AppendEmbeddedPosterOutro &&
+                                 !string.IsNullOrWhiteSpace(request.EmbeddedPosterPath) &&
+                                 File.Exists(request.EmbeddedPosterPath) &&
+                                 request.PosterOutroDurationSeconds >= 0.5;
+            var posterDurSec = hasPosterOutro ? Math.Clamp(request.PosterOutroDurationSeconds, 0.5, 15.0) : 0.0;
+            var posterFadeSec = hasPosterOutro && request.PosterOutroFade != PosterOutroFadeEffect.None
+                ? Math.Clamp(request.PosterOutroFadeSeconds, 0.1, Math.Max(0.1, Math.Min(posterDurSec * 0.48, durationSec * 0.48)))
+                : 0.0;
+            var useCrossfade = hasPosterOutro &&
+                               request.PosterOutroFade == PosterOutroFadeEffect.CrossfadeFromScene &&
+                               durationSec > posterFadeSec + 0.25 &&
+                               posterDurSec > posterFadeSec + 0.25;
+            var expectedTotalSec = durationSec + posterDurSec - (useCrossfade ? posterFadeSec : 0.0);
+
             async Task<(bool Ok, string Error)> RunEncodeAsync(TranscodeVideoCodec codec)
             {
                 var effectiveReq = request with { VideoCodec = codec };
                 var args = BuildCutArguments(effectiveReq, tempAssPath, fontsDir, tempOutputPath, outWidth, outHeight);
 
                 logger.LogInformation(
-                    "[SceneCutter] Rendering clip '{Name}' ({Start:0.00}s -> {End:0.00}s, {Dur:0.00}s, Audio=0:a:{Audio}, SubBurn={Sub}, Codec={Codec}, Aspect={Aspect})",
+                    "[SceneCutter] Rendering clip '{Name}' ({Start:0.00}s -> {End:0.00}s, {Dur:0.00}s, Audio=0:a:{Audio}, SubBurn={Sub}, PosterOutro={Poster} ({PosterDur:0.#}s/{PosterFade}), Codec={Codec}, Aspect={Aspect})",
                     Path.GetFileName(finalOutputPath), startSec, request.EndSeconds, durationSec,
-                    request.AudioTrackOrder, tempAssPath is not null, codec, request.AspectRatio);
+                    request.AudioTrackOrder, tempAssPath is not null, hasPosterOutro, posterDurSec, request.PosterOutroFade, codec, request.AspectRatio);
 
-                var totalDurationUs = Math.Max(1.0, durationSec * 1_000_000.0);
+                var totalDurationUs = Math.Max(1.0, expectedTotalSec * 1_000_000.0);
                 long currentOutUs = 0;
                 string currentSpeed = "";
                 var lastReportUtc = DateTime.MinValue;
@@ -367,12 +381,12 @@ public class SceneCutterService(
             var sizeBytes = new FileInfo(finalOutputPath).Length;
             var finalFileName = Path.GetFileName(finalOutputPath);
 
-            var msg = $"Exported '{finalFileName}' ({FormatHelper.FormatDuration(durationSec)} · {FormatHelper.FormatFileSize(sizeBytes)})";
+            var msg = $"Exported '{finalFileName}' ({FormatHelper.FormatDuration(expectedTotalSec)} · {FormatHelper.FormatFileSize(sizeBytes)})";
             progressPercent?.Report(100);
             statusMessage?.Report(msg);
             logger.LogInformation("[SceneCutter] {Message}", msg);
 
-            return new SceneCutResult(true, finalOutputPath, finalFileName, sizeBytes, durationSec, msg);
+            return new SceneCutResult(true, finalOutputPath, finalFileName, sizeBytes, expectedTotalSec, msg);
         }
         catch (OperationCanceledException)
         {
@@ -631,6 +645,19 @@ public class SceneCutterService(
         var durationSec = Math.Max(0.2, request.EndSeconds - startSec);
         var audioIdx = Math.Max(0, request.AudioTrackOrder);
 
+        var hasPosterOutro = request.AppendEmbeddedPosterOutro &&
+                             !string.IsNullOrWhiteSpace(request.EmbeddedPosterPath) &&
+                             request.PosterOutroDurationSeconds >= 0.5;
+        var posterDurSec = hasPosterOutro ? Math.Clamp(request.PosterOutroDurationSeconds, 0.5, 15.0) : 0.0;
+        var posterFadeSec = hasPosterOutro && request.PosterOutroFade != PosterOutroFadeEffect.None
+            ? Math.Clamp(request.PosterOutroFadeSeconds, 0.1, Math.Max(0.1, Math.Min(posterDurSec * 0.48, durationSec * 0.48)))
+            : 0.0;
+        var useCrossfade = hasPosterOutro &&
+                           request.PosterOutroFade == PosterOutroFadeEffect.CrossfadeFromScene &&
+                           durationSec > posterFadeSec + 0.25 &&
+                           posterDurSec > posterFadeSec + 0.25;
+        var expectedTotalSec = durationSec + posterDurSec - (useCrossfade ? posterFadeSec : 0.0);
+
         var args = new List<string>
         {
             "-hide_banner",
@@ -640,25 +667,162 @@ public class SceneCutterService(
             "-y",
             "-threads", "0",
             "-ss", startSec.ToString("0.###", CultureInfo.InvariantCulture),
-            "-i", request.SourceMediaPath,
-            "-t", durationSec.ToString("0.###", CultureInfo.InvariantCulture)
+            "-t", durationSec.ToString("0.###", CultureInfo.InvariantCulture),
+            "-i", request.SourceMediaPath
         };
 
-        // Build video filtergraph (framing + subtitle burn-in + optional fades)
         var assFilter = BuildAssFilterClause(assSubtitlePath, fontsDirectory);
-        var fadeFilters = BuildVideoFadeClauses(durationSec, request.FadeDurationSeconds);
+        var skipSceneFadeOut = useCrossfade;
+        var fadeFilters = BuildVideoFadeClauses(durationSec, request.FadeDurationSeconds, includeFadeOut: !skipSceneFadeOut);
 
-        if (request.AspectRatio == SceneAspectRatio.Vertical9x16Blur)
+        if (hasPosterOutro)
+        {
+            // Input 1: Embedded poster image looped for posterDurSec at 30fps
+            var pDurStr = posterDurSec.ToString("0.###", CultureInfo.InvariantCulture);
+            args.Add("-loop"); args.Add("1");
+            args.Add("-framerate"); args.Add("30");
+            args.Add("-t"); args.Add(pDurStr);
+            args.Add("-i"); args.Add(request.EmbeddedPosterPath!);
+
+            // Input 2: Silent stereo audio tail for the poster card so audio stream stays synchronized to the end
+            var audioTailSec = Math.Max(0.1, useCrossfade ? posterDurSec - posterFadeSec : posterDurSec);
+            args.Add("-f"); args.Add("lavfi");
+            args.Add("-t"); args.Add(audioTailSec.ToString("0.###", CultureInfo.InvariantCulture));
+            args.Add("-i"); args.Add("anullsrc=channel_layout=stereo:sample_rate=48000");
+
+            // Build scene video filter chain -> [vscene] (normalized to exact outWidth x outHeight, 30fps, SAR 1:1)
+            var fcParts = new List<string>();
+            if (request.AspectRatio == SceneAspectRatio.Vertical9x16Blur)
+            {
+                var postChain = new List<string>();
+                if (!string.IsNullOrEmpty(assFilter)) postChain.Add(assFilter);
+                postChain.AddRange(fadeFilters);
+                postChain.Add("fps=30");
+                postChain.Add("setsar=1");
+                postChain.Add("format=yuv420p");
+                postChain.Add("setpts=PTS-STARTPTS");
+
+                fcParts.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "[0:v:0]setpts=PTS-STARTPTS,split=2[bg][fg];" +
+                    "[bg]scale={0}:{1}:force_original_aspect_ratio=increase,crop={0}:{1},boxblur=24:6,eq=brightness=-0.12:saturation=0.85[bgblur];" +
+                    "[fg]scale={0}:-2:force_original_aspect_ratio=decrease[fgscaled];" +
+                    "[bgblur][fgscaled]overlay=(W-w)/2:(H-h)/2,{2}[vscene]",
+                    outWidth, outHeight, string.Join(",", postChain)));
+            }
+            else
+            {
+                var sceneChain = new List<string> { "setpts=PTS-STARTPTS" };
+                if (request.AspectRatio is SceneAspectRatio.Vertical9x16Crop or SceneAspectRatio.Square1x1 or SceneAspectRatio.Cinema21x9)
+                {
+                    sceneChain.Add($"scale={outWidth}:{outHeight}:force_original_aspect_ratio=increase");
+                    sceneChain.Add($"crop={outWidth}:{outHeight}");
+                }
+                else
+                {
+                    sceneChain.Add($"scale={outWidth}:{outHeight}:force_original_aspect_ratio=decrease");
+                    sceneChain.Add($"pad={outWidth}:{outHeight}:(ow-iw)/2:(oh-ih)/2:black");
+                }
+
+                if (!string.IsNullOrEmpty(assFilter)) sceneChain.Add(assFilter);
+                sceneChain.AddRange(fadeFilters);
+                sceneChain.Add("fps=30");
+                sceneChain.Add("setsar=1");
+                sceneChain.Add("format=yuv420p");
+                sceneChain.Add("setpts=PTS-STARTPTS");
+
+                fcParts.Add($"[0:v:0]{string.Join(",", sceneChain)}[vscene]");
+            }
+
+            // Build cinema poster end-card: blurred ambient poster backdrop + crisp centered 2:3 embedded poster
+            var fgMaxH = MakeEven(Math.Max(64, (int)Math.Round(outHeight * 0.88)));
+            var fgMaxW = MakeEven(Math.Max(64, (int)Math.Round(outWidth * 0.88)));
+            var posterPost = new List<string> { "fps=30", "setsar=1", "format=yuv420p", "setpts=PTS-STARTPTS" };
+            var pfStr = posterFadeSec.ToString("0.###", CultureInfo.InvariantCulture);
+            var pOutStart = Math.Max(0, posterDurSec - posterFadeSec).ToString("0.###", CultureInfo.InvariantCulture);
+
+            switch (request.PosterOutroFade)
+            {
+                case PosterOutroFadeEffect.FadeInOnly:
+                    posterPost.Add($"fade=t=in:st=0:d={pfStr}");
+                    break;
+                case PosterOutroFadeEffect.FadeOutOnly:
+                    posterPost.Add($"fade=t=out:st={pOutStart}:d={pfStr}");
+                    break;
+                case PosterOutroFadeEffect.FadeInAndOut:
+                    posterPost.Add($"fade=t=in:st=0:d={pfStr}");
+                    posterPost.Add($"fade=t=out:st={pOutStart}:d={pfStr}");
+                    break;
+                case PosterOutroFadeEffect.CrossfadeFromScene:
+                    // Crossfade handles entry smoothly; fade smoothly to black at the very end of the poster card
+                    posterPost.Add($"fade=t=out:st={pOutStart}:d={pfStr}");
+                    break;
+            }
+
+            fcParts.Add(string.Format(
+                CultureInfo.InvariantCulture,
+                "[1:v]split=2[pbg][pfg];" +
+                "[pbg]scale={0}:{1}:force_original_aspect_ratio=increase,crop={0}:{1},boxblur=28:8,eq=brightness=-0.22:saturation=0.9[pbgblur];" +
+                "[pfg]scale={2}:{3}:force_original_aspect_ratio=decrease[pfgscaled];" +
+                "[pbgblur][pfgscaled]overlay=(W-w)/2:(H-h)/2,{4}[vposter]",
+                outWidth, outHeight, fgMaxW, fgMaxH, string.Join(",", posterPost)));
+
+            if (useCrossfade)
+            {
+                var xfadeOffset = Math.Max(0, durationSec - posterFadeSec).ToString("0.###", CultureInfo.InvariantCulture);
+                fcParts.Add($"[vscene][vposter]xfade=transition=fade:duration={pfStr}:offset={xfadeOffset},format=yuv420p,setpts=PTS-STARTPTS[vout]");
+            }
+            else
+            {
+                fcParts.Add("[vscene][vposter]concat=n=2:v=1:a=0,format=yuv420p,setpts=PTS-STARTPTS[vout]");
+            }
+
+            // Build scene audio + silent poster outro tail -> [aout]
+            var sceneAudioFilters = new List<string>();
+            if (request.NormalizeAudio)
+                sceneAudioFilters.Add("loudnorm=I=-16:TP=-1.5:LRA=11");
+
+            if (request.FadeDurationSeconds > 0.05 && durationSec > request.FadeDurationSeconds * 2.2)
+            {
+                var fd = request.FadeDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+                var fadeOutStart = (durationSec - request.FadeDurationSeconds).ToString("0.###", CultureInfo.InvariantCulture);
+                sceneAudioFilters.Add($"afade=t=in:st=0:d={fd}");
+                sceneAudioFilters.Add($"afade=t=out:st={fadeOutStart}:d={fd}");
+            }
+            else if (useCrossfade)
+            {
+                // Smoothly fade out scene audio during crossfade into the silent poster card
+                var audioFadeStart = Math.Max(0, durationSec - posterFadeSec).ToString("0.###", CultureInfo.InvariantCulture);
+                sceneAudioFilters.Add($"afade=t=out:st={audioFadeStart}:d={pfStr}");
+            }
+
+            sceneAudioFilters.Add("aresample=48000");
+            sceneAudioFilters.Add("aformat=sample_fmts=fltp:channel_layouts=stereo");
+            sceneAudioFilters.Add("asetpts=PTS-STARTPTS");
+
+            fcParts.Add($"[0:a:{audioIdx}]{string.Join(",", sceneAudioFilters)}[ascene]");
+            fcParts.Add("[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[aposter]");
+            fcParts.Add("[ascene][aposter]concat=n=2:v=0:a=1[aout]");
+
+            args.Add("-filter_complex");
+            args.Add(string.Join(";", fcParts));
+            args.Add("-map"); args.Add("[vout]");
+            args.Add("-map"); args.Add("[aout]");
+            args.Add("-sn");
+            args.Add("-dn");
+        }
+        else if (request.AspectRatio == SceneAspectRatio.Vertical9x16Blur)
         {
             // Blurred vertical background + crisp centered foreground + burned-in ASS subtitles
             var postChain = new List<string>();
             if (!string.IsNullOrEmpty(assFilter)) postChain.Add(assFilter);
             postChain.AddRange(fadeFilters);
             postChain.Add("format=yuv420p");
+            postChain.Add("setpts=PTS-STARTPTS");
 
             var fc = string.Format(
                 CultureInfo.InvariantCulture,
-                "[0:v:0]split=2[bg][fg];" +
+                "[0:v:0]setpts=PTS-STARTPTS,split=2[bg][fg];" +
                 "[bg]scale={0}:{1}:force_original_aspect_ratio=increase,crop={0}:{1},boxblur=24:6,eq=brightness=-0.12:saturation=0.85[bgblur];" +
                 "[fg]scale={0}:-2:force_original_aspect_ratio=decrease[fgscaled];" +
                 "[bgblur][fgscaled]overlay=(W-w)/2:(H-h)/2,{2}[vout]",
@@ -668,10 +832,14 @@ public class SceneCutterService(
             args.Add(fc);
             args.Add("-map");
             args.Add("[vout]");
+            args.Add("-map");
+            args.Add($"0:a:{audioIdx}?");
+            args.Add("-sn");
+            args.Add("-dn");
         }
         else
         {
-            var vFilters = new List<string>();
+            var vFilters = new List<string> { "setpts=PTS-STARTPTS" };
             switch (request.AspectRatio)
             {
                 case SceneAspectRatio.Vertical9x16Crop:
@@ -706,13 +874,11 @@ public class SceneCutterService(
             args.Add("0:v:0");
             args.Add("-vf");
             args.Add(string.Join(",", vFilters));
+            args.Add("-map");
+            args.Add($"0:a:{audioIdx}?");
+            args.Add("-sn");
+            args.Add("-dn");
         }
-
-        // Map selected audio track only
-        args.Add("-map");
-        args.Add($"0:a:{audioIdx}?");
-        args.Add("-sn");
-        args.Add("-dn");
 
         // Video encoder & quality
         var quality = Math.Clamp(request.QualityValue, 15, 34);
@@ -750,21 +916,34 @@ public class SceneCutterService(
         args.Add("-pix_fmt");
         args.Add("yuv420p");
 
-        // Audio filter chain (loudness normalize + optional fade in/out)
-        var aFilters = new List<string>();
-        if (request.NormalizeAudio)
-            aFilters.Add("loudnorm=I=-16:TP=-1.5:LRA=11");
+        // Regular keyframe interval so short clips seek smoothly & accurately in VLC and web players
+        args.Add("-g");
+        args.Add("48");
 
-        if (request.FadeDurationSeconds > 0.05 && durationSec > request.FadeDurationSeconds * 2.2)
-        {
-            var fd = request.FadeDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture);
-            var fadeOutStart = (durationSec - request.FadeDurationSeconds).ToString("0.###", CultureInfo.InvariantCulture);
-            aFilters.Add($"afade=t=in:st=0:d={fd}");
-            aFilters.Add($"afade=t=out:st={fadeOutStart}:d={fd}");
-        }
+        // Strip all inherited source container/stream metadata & movie chapters
+        // (prevents source movie chapter tracks from reporting wrong total length / breaking VLC seekbar,
+        //  and removes release-group titles from the source file)
+        var cleanTitle = BuildCleanClipTitle(request.OutputFileName, request.MovieTitle);
+        args.Add("-map_metadata"); args.Add("-1");
+        args.Add("-map_metadata:s"); args.Add("-1");
+        args.Add("-map_chapters"); args.Add("-1");
+        args.Add("-metadata"); args.Add($"title={cleanTitle}");
 
-        if (aFilters.Count > 0)
+        // Audio filter chain when not already routed inside filter_complex (poster outro)
+        if (!hasPosterOutro)
         {
+            var aFilters = new List<string> { "asetpts=PTS-STARTPTS" };
+            if (request.NormalizeAudio)
+                aFilters.Add("loudnorm=I=-16:TP=-1.5:LRA=11");
+
+            if (request.FadeDurationSeconds > 0.05 && durationSec > request.FadeDurationSeconds * 2.2)
+            {
+                var fd = request.FadeDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+                var fadeOutStart = (durationSec - request.FadeDurationSeconds).ToString("0.###", CultureInfo.InvariantCulture);
+                aFilters.Add($"afade=t=in:st=0:d={fd}");
+                aFilters.Add($"afade=t=out:st={fadeOutStart}:d={fd}");
+            }
+
             args.Add("-af");
             args.Add(string.Join(",", aFilters));
         }
@@ -775,6 +954,12 @@ public class SceneCutterService(
         args.Add("192k");
         args.Add("-ac");
         args.Add("2");
+
+        // Normalize output timestamps to zero and clamp exact container duration
+        args.Add("-avoid_negative_ts");
+        args.Add("make_zero");
+        args.Add("-t");
+        args.Add(expectedTotalSec.ToString("0.###", CultureInfo.InvariantCulture));
 
         if (request.OutputFormat == SceneOutputFormat.Mp4)
         {
@@ -791,6 +976,22 @@ public class SceneCutterService(
 
         args.Add(outputPath);
         return args;
+    }
+
+    private static string BuildCleanClipTitle(string? outputFileName, string? movieTitle)
+    {
+        var candidate = !string.IsNullOrWhiteSpace(outputFileName)
+            ? Path.GetFileNameWithoutExtension(outputFileName.Trim())
+            : movieTitle?.Trim();
+
+        if (string.IsNullOrWhiteSpace(candidate))
+            candidate = movieTitle?.Trim();
+
+        if (string.IsNullOrWhiteSpace(candidate))
+            return "Cut Scene";
+
+        var cleaned = candidate.Replace('_', ' ').Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? "Cut Scene" : cleaned;
     }
 
     public string GetTargetOutputPath(
@@ -1060,16 +1261,19 @@ public class SceneCutterService(
         return $"ass=filename='{escapedAss}'";
     }
 
-    private static List<string> BuildVideoFadeClauses(double durationSec, double fadeSeconds)
+    private static List<string> BuildVideoFadeClauses(double durationSec, double fadeSeconds, bool includeFadeOut = true)
     {
         var list = new List<string>();
         if (fadeSeconds <= 0.05 || durationSec <= fadeSeconds * 2.2)
             return list;
 
         var fd = fadeSeconds.ToString("0.###", CultureInfo.InvariantCulture);
-        var fadeOutStart = (durationSec - fadeSeconds).ToString("0.###", CultureInfo.InvariantCulture);
         list.Add($"fade=t=in:st=0:d={fd}");
-        list.Add($"fade=t=out:st={fadeOutStart}:d={fd}");
+        if (includeFadeOut)
+        {
+            var fadeOutStart = (durationSec - fadeSeconds).ToString("0.###", CultureInfo.InvariantCulture);
+            list.Add($"fade=t=out:st={fadeOutStart}:d={fd}");
+        }
         return list;
     }
 

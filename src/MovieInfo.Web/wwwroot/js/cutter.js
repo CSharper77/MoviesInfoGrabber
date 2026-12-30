@@ -573,11 +573,14 @@ window.sceneCutterStudio = (function () {
         }
 
         if (s.loopRegion && s.video && !s.video.paused && !s.video.ended && s.isDragging === null) {
-            if (current >= s.outSec - 0.08 && s.outSec > s.inSec + 0.3) {
+            const wasInsideCut = s.prevMovieTime >= s.inSec - 0.5 && s.prevMovieTime < s.outSec;
+            if (wasInsideCut && current >= s.outSec - 0.08 && current <= s.outSec + 1.5 && s.outSec > s.inSec + 0.3) {
+                s.prevMovieTime = s.inSec;
                 seekTo(s.inSec, true);
                 return;
             }
         }
+        s.prevMovieTime = current;
 
         renderSubtitleOverlay(s, current);
     }
@@ -606,6 +609,7 @@ window.sceneCutterStudio = (function () {
             : Math.max(0, targetSeconds);
 
         s.playheadSec = clamped;
+        s.prevMovieTime = clamped;
         ensureVisible(s, clamped);
 
         const video = s.video;
@@ -680,6 +684,7 @@ window.sceneCutterStudio = (function () {
             inSec: config.inSeconds || 0,
             outSec: config.outSeconds || Math.min(30, config.durationSeconds || 30),
             playheadSec: config.inSeconds || 0,
+            prevMovieTime: config.inSeconds || 0,
             baseOffsetSec: 0,
             hasLoadedSource: false,
             playbackRate: 1,
@@ -803,102 +808,46 @@ window.sceneCutterStudio = (function () {
         });
 
         const surface = s.els.timelineSurface;
-        const showHover = (clientX, labelPrefix, sec) => {
+        const showHover = (clientX, sec) => {
             if (!s.els.hoverTip || !surface) return;
             const rect = surface.getBoundingClientRect();
             const relX = Math.max(24, Math.min(rect.width - 24, clientX - rect.left));
             s.els.hoverTip.style.left = `${relX}px`;
-            s.els.hoverTip.textContent = labelPrefix ? `${labelPrefix} ${formatTimecode(sec)}` : formatTimecode(sec);
+            s.els.hoverTip.textContent = formatTimecode(sec);
             s.els.hoverTip.classList.add('visible');
         };
 
-        on(s.els.handleIn, 'pointerdown', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            s.isDragging = 'in';
-            surface.setPointerCapture(e.pointerId);
-            showHover(e.clientX, 'IN', s.inSec);
-        });
-
-        on(s.els.handleOut, 'pointerdown', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            s.isDragging = 'out';
-            surface.setPointerCapture(e.pointerId);
-            showHover(e.clientX, 'OUT', s.outSec);
-        });
-
-        on(s.els.selectionBand, 'pointerdown', (e) => {
-            if (e.shiftKey || e.target.classList.contains('nle-selection-grip')) {
-                e.preventDefault();
-                e.stopPropagation();
-                s.isDragging = 'region';
-                s.dragAnchorSec = clientXToTime(s, e.clientX);
-                s.dragOrigIn = s.inSec;
-                s.dragOrigOut = s.outSec;
-                surface.setPointerCapture(e.pointerId);
-                showHover(e.clientX, 'MOVE', s.inSec);
-            }
-        });
-
+        // Timeline cursor controls ONLY the blue playhead bar — user can scrub & view anywhere freely;
+        // IN and OUT markers are read-only visual indicators set via buttons, sliders, textboxes, or cue snap.
         on(surface, 'pointerdown', (e) => {
-            if (s.isDragging) return;
             e.preventDefault();
             s.isDragging = 'playhead';
             surface.setPointerCapture(e.pointerId);
             s.dragPlayheadSec = clientXToTime(s, e.clientX);
-            showHover(e.clientX, '', s.dragPlayheadSec);
+            showHover(e.clientX, s.dragPlayheadSec);
             updateTimelineVisuals(s);
         });
 
         on(surface, 'pointermove', (e) => {
             const hoverSec = clientXToTime(s, e.clientX);
             if (!s.isDragging) {
-                showHover(e.clientX, '', hoverSec);
+                showHover(e.clientX, hoverSec);
                 return;
             }
-            const dur = getDuration(s);
-            if (s.isDragging === 'in') {
-                s.inSec = Math.max(0, Math.min(hoverSec, Math.max(0, s.outSec - 0.5)));
-                showHover(e.clientX, 'IN', s.inSec);
-                renderRulerAndCues(s);
-                updateTimelineVisuals(s);
-            } else if (s.isDragging === 'out') {
-                s.outSec = Math.min(dur, Math.max(hoverSec, s.inSec + 0.5));
-                showHover(e.clientX, 'OUT', s.outSec);
-                renderRulerAndCues(s);
-                updateTimelineVisuals(s);
-            } else if (s.isDragging === 'region') {
-                const delta = hoverSec - s.dragAnchorSec;
-                const len = s.dragOrigOut - s.dragOrigIn;
-                const nextIn = Math.max(0, Math.min(dur - len, s.dragOrigIn + delta));
-                s.inSec = nextIn;
-                s.outSec = nextIn + len;
-                showHover(e.clientX, 'IN', s.inSec);
-                renderRulerAndCues(s);
-                updateTimelineVisuals(s);
-            } else if (s.isDragging === 'playhead') {
-                s.dragPlayheadSec = hoverSec;
-                showHover(e.clientX, '', hoverSec);
-                updateTimelineVisuals(s);
-            }
+            s.dragPlayheadSec = hoverSec;
+            showHover(e.clientX, hoverSec);
+            updateTimelineVisuals(s);
         });
 
         const endDrag = (e) => {
             if (!s.isDragging) return;
-            const mode = s.isDragging;
             s.isDragging = null;
             try { surface.releasePointerCapture(e.pointerId); } catch { }
             if (s.els.hoverTip) s.els.hoverTip.classList.remove('visible');
 
-            if (mode === 'playhead') {
-                const wasPlaying = s.video && !s.video.paused && !s.video.ended;
-                seekTo(s.dragPlayheadSec, wasPlaying || !s.hasLoadedSource);
-            } else {
-                notifyBlazorRange(s);
-                if (mode === 'in') seekTo(s.inSec, false);
-                else if (mode === 'out') seekTo(Math.max(0, s.outSec - 0.1), false);
-            }
+            const wasPlaying = s.video && !s.video.paused && !s.video.ended;
+            s.prevMovieTime = s.dragPlayheadSec;
+            seekTo(s.dragPlayheadSec, wasPlaying || !s.hasLoadedSource);
         };
 
         on(surface, 'pointerup', endDrag);

@@ -47,6 +47,15 @@ public enum SceneSaveLocation
     ConfiguredOutputDirectory = 1
 }
 
+public enum PosterOutroFadeEffect
+{
+    None = 0,
+    FadeInOnly = 1,
+    FadeOutOnly = 2,
+    FadeInAndOut = 3,
+    CrossfadeFromScene = 4
+}
+
 public class SubtitleStyleTemplate
 {
     public int Id { get; set; }
@@ -147,7 +156,12 @@ public record SceneCutRequest(
     double FadeDurationSeconds,
     bool NormalizeAudio,
     SceneSaveLocation SaveLocation,
-    string? ConfiguredOutputDirectory = null);
+    string? ConfiguredOutputDirectory = null,
+    bool AppendEmbeddedPosterOutro = false,
+    string? EmbeddedPosterPath = null,
+    double PosterOutroDurationSeconds = 3.0,
+    PosterOutroFadeEffect PosterOutroFade = PosterOutroFadeEffect.FadeInAndOut,
+    double PosterOutroFadeSeconds = 0.6);
 
 public record SceneCutResult(
     bool Success,
