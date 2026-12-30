@@ -362,7 +362,9 @@ else
                                 </button>
                                 <a class="btn btn-secondary btn-sm"
                                    data-tooltip="Download this cut scene file to your device"
-                                   href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                   href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true"
+                                   download="@clip.FileName"
+                                   data-enhance-nav="false">
                                     <Icon Name="download" Size="13" />
                                 </a>
                                 <button type="button"
@@ -456,7 +458,7 @@ else
                                         <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Rename clip" @onclick="() => OpenTheaterModal(clip, startRename: true)">
                                             <Icon Name="type" Size="13" />
                                         </button>
-                                        <a class="btn btn-secondary btn-sm" data-tooltip="Download clip" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                        <a class="btn btn-secondary btn-sm" data-tooltip="Download clip" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true" download="@clip.FileName" data-enhance-nav="false">
                                             <Icon Name="download" Size="13" />
                                         </a>
                                         <button type="button" class="btn btn-danger btn-sm" data-tooltip="Delete clip" @onclick="() => _pendingDeleteFileName = clip.FileName">
@@ -535,7 +537,9 @@ else
                     }
                     <a class="btn btn-success btn-sm"
                        data-tooltip="Download this clip file to your device"
-                       href="/api/clips/@Uri.EscapeDataString(_activeClip.FileName)?download=true">
+                       href="/api/clips/@Uri.EscapeDataString(_activeClip.FileName)?download=true"
+                       download="@_activeClip.FileName"
+                       data-enhance-nav="false">
                         <Icon Name="download" Size="14" />
                         <span>Download</span>
                     </a>

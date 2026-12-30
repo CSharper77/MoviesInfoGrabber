@@ -111,7 +111,7 @@
                         <Icon Name="play" Size="13" />
                         <span>Watch Clip</span>
                     </button>
-                    <a class="btn btn-success btn-sm" data-tooltip="Download the exported clip file to your device" href="/api/clips/@Uri.EscapeDataString(_lastCompletedClipFileName!)?download=true">
+                    <a class="btn btn-success btn-sm" data-tooltip="Download the exported clip file to your device" href="/api/clips/@Uri.EscapeDataString(_lastCompletedClipFileName!)?download=true" download="@_lastCompletedClipFileName" data-enhance-nav="false">
                         <Icon Name="download" Size="13" />
                         <span>Download</span>
                     </a>
@@ -240,7 +240,7 @@
                                     <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Play this exported clip in a preview modal" @onclick="() => OpenClipPreviewModal(clip.FileName)">
                                         <Icon Name="play" Size="13" />
                                     </button>
-                                    <a class="btn btn-primary btn-sm" data-tooltip="Download this clip to your computer" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                    <a class="btn btn-primary btn-sm" data-tooltip="Download this clip to your computer" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true" download="@clip.FileName" data-enhance-nav="false">
                                         <Icon Name="download" Size="13" />
                                     </a>
                                     <button type="button" class="btn btn-danger btn-sm" data-tooltip="Permanently delete this clip from the Clips Library" @onclick="() => DeleteClip(clip.FileName)">
@@ -1335,7 +1335,7 @@
                                                 <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Watch this exported clip with burned-in subtitles in a modal player" @onclick="() => OpenClipPreviewModal(clip.FileName)">
                                                     <Icon Name="play" Size="13" />
                                                 </button>
-                                                <a class="btn btn-primary btn-sm" data-tooltip="Download this clip file to your device" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                                <a class="btn btn-primary btn-sm" data-tooltip="Download this clip file to your device" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true" download="@clip.FileName" data-enhance-nav="false">
                                                     <Icon Name="download" Size="13" />
                                                 </a>
                                                 <button type="button" class="btn btn-danger btn-sm" data-tooltip="Permanently delete this clip from disk" @onclick="() => DeleteClip(clip.FileName)">
@@ -1362,7 +1362,7 @@
             <div class="modal-header">
                 <h3><Icon Name="play-circle" Size="18" /> @_previewModalClipFileName</h3>
                 <div style="display:flex; gap:0.5rem;">
-                    <a class="btn btn-success btn-sm" href="/api/clips/@Uri.EscapeDataString(_previewModalClipFileName)?download=true">
+                    <a class="btn btn-success btn-sm" href="/api/clips/@Uri.EscapeDataString(_previewModalClipFileName)?download=true" download="@_previewModalClipFileName" data-enhance-nav="false">
                         <Icon Name="download" Size="14" />
                         <span>Download</span>
                     </a>

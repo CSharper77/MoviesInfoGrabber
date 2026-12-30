@@ -93,6 +93,7 @@
     private bool _showBanner;
     private int _activeOrQueuedCount;
     private int _queuedCount;
+    private bool _disposed;
 
     protected override void OnInitialized()
     {
@@ -117,6 +118,8 @@
 
     private void HandleProgress(JobProgressUpdate update)
     {
+        if (_disposed) return;
+
         RefreshCounts();
         // Keep displaying the actively running job in the banner if a new job was simply queued behind it
         if (update.Status != BackgroundJobStatus.Queued || _latestJob is null ||
@@ -125,7 +128,18 @@
             _latestJob = update;
         }
         _showBanner = true;
-        _ = InvokeAsync(StateHasChanged);
+
+        _ = InvokeAsync(() =>
+        {
+            if (!_disposed)
+            {
+                StateHasChanged();
+            }
+        }).ContinueWith(
+            static _ => { },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default);
     }
 
     private static string GetJobBadgeClass(BackgroundJobStatus status) => status switch
@@ -139,6 +153,7 @@
 
     public void Dispose()
     {
+        _disposed = true;
         ProgressNotifier.OnProgress -= HandleProgress;
     }
 }
