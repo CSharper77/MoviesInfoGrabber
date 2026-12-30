@@ -1,0 +1,847 @@
+@page "/clips"
+@implements IDisposable
+@inject ISettingsService SettingsService
+@inject ISceneCutterService SceneCutterService
+@inject IJobProgressNotifier ProgressNotifier
+@inject ILogger<CutScenes> Logger
+
+<PageTitle>Cut Scenes Gallery — MovieInfo</PageTitle>
+
+<div class="page-header">
+    <div>
+        <h1><Icon Name="clapperboard" Size="24" /> Cut Scenes Gallery</h1>
+        <p class="subtitle-muted">
+            @if (!HasConfiguredOutputDir)
+            {
+                <span>Configure a Default Output Directory in Settings to browse, preview, rename, and download your generated cut scenes here.</span>
+            }
+            else
+            {
+                <span>Browse, play, rename, and download scenes exported to <code>@_outputDirectory</code>.</span>
+            }
+        </p>
+    </div>
+
+    <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+        @if (HasConfiguredOutputDir)
+        {
+            <button type="button"
+                    class="btn btn-secondary"
+                    disabled="@_scanning"
+                    data-tooltip="Rescan your configured output directory for newly exported or modified cut scenes"
+                    @onclick="ScanClipsAsync">
+                <Icon Name="refresh" Size="15" CssClass="@(_scanning ? "icon-spin" : null)" />
+                <span>@(_scanning ? "Scanning..." : "Rescan Folder")</span>
+            </button>
+        }
+        <a class="btn btn-primary"
+           href="/cutter"
+           data-tooltip="Open Scene Cutter Studio to trim a new scene with burned-in subtitles">
+            <Icon Name="scissors" Size="15" />
+            <span>New Cut Scene</span>
+        </a>
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_bannerMessage))
+{
+    <div class="alert @(_bannerError ? "alert-danger" : "alert-success")" style="margin-bottom:1rem; display:flex; align-items:center; justify-content:space-between; gap:0.75rem;">
+        <span>@_bannerMessage</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Dismiss notification" @onclick="() => _bannerMessage = null">
+            <Icon Name="x" Size="13" />
+        </button>
+    </div>
+}
+
+@if (_loading)
+{
+    <div class="empty-state">
+        <h2>Loading Cut Scenes...</h2>
+    </div>
+}
+else if (!HasConfiguredOutputDir)
+{
+    <!-- Output Directory Not Set — Strict Guard (No Scan Performed) -->
+    <div class="clips-setup-card">
+        <div class="clips-setup-icon">
+            <Icon Name="folder" Size="34" />
+        </div>
+        <h2>Default Output Directory Not Configured</h2>
+        <p>
+            Cut Scenes Gallery only scans scenes when <strong>Default Output Directory for Cut Scenes</strong> is set in Settings.
+            Right now, cut scenes are saved alongside each source movie file and no folder is scanned here.
+        </p>
+        <div class="clips-setup-actions">
+            <a class="btn btn-primary"
+               href="/settings"
+               data-tooltip="Open Settings → Section 5 (Scene Cutter Studio Defaults) to set your Default Output Directory">
+                <Icon Name="settings" Size="15" />
+                <span>Set Output Directory in Settings</span>
+            </a>
+            <a class="btn btn-secondary"
+               href="/cutter"
+               data-tooltip="Open Scene Cutter Studio to cut scenes alongside your movies">
+                <Icon Name="scissors" Size="15" />
+                <span>Go to Scene Cutter</span>
+            </a>
+        </div>
+    </div>
+}
+else if (!_directoryExists)
+{
+    <div class="clips-setup-card">
+        <div class="clips-setup-icon" style="color:#fcd34d; border-color:rgba(245,158,11,0.45); background:rgba(245,158,11,0.14);">
+            <Icon Name="alert-triangle" Size="34" />
+        </div>
+        <h2>Output Folder Does Not Exist Yet</h2>
+        <p>
+            Your configured output directory <span class="mono-path" style="display:inline-block; margin:0.25rem 0;">@_outputDirectory</span> was not found on disk yet.
+            It will be created automatically the first time you export a cut scene, or you can update it in Settings.
+        </p>
+        <div class="clips-setup-actions">
+            <a class="btn btn-primary" href="/cutter" data-tooltip="Create your first cut scene in Scene Cutter Studio">
+                <Icon Name="scissors" Size="15" />
+                <span>Create First Cut Scene</span>
+            </a>
+            <a class="btn btn-secondary" href="/settings" data-tooltip="Check or change the Default Output Directory in Settings">
+                <Icon Name="settings" Size="15" />
+                <span>Update Path in Settings</span>
+            </a>
+        </div>
+    </div>
+}
+else
+{
+    <!-- Summary Strip -->
+    <div class="summary-strip">
+        <div class="stat-card" data-tooltip="Total generated cut scenes found in your configured output directory">
+            <span class="stat-label"><Icon Name="clapperboard" Size="13" /> Total Scenes</span>
+            <span class="stat-value accent">@_clips.Count</span>
+        </div>
+        <div class="stat-card" data-tooltip="Combined playback duration of all cut scenes in this folder">
+            <span class="stat-label"><Icon Name="clock" Size="13" /> Total Reel Time</span>
+            <span class="stat-value success">@FormatTotalDuration()</span>
+        </div>
+        <div class="stat-card" data-tooltip="Total disk space used by all cut scenes in this folder">
+            <span class="stat-label"><Icon Name="database" Size="13" /> Total Storage</span>
+            <span class="stat-value">@FormatHelper.FormatFileSize(_clips.Sum(c => c.FileSizeBytes))</span>
+        </div>
+        <div class="stat-card" data-tooltip="Configured Default Output Directory being scanned (click Settings to change)">
+            <span class="stat-label"><Icon Name="folder" Size="13" /> Output Directory</span>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.4rem; margin-top:0.15rem;">
+                <span class="clips-folder-path" title="@_outputDirectory">@_outputDirectory</span>
+                <a href="/settings" class="btn btn-secondary btn-sm" style="padding:0.2rem 0.45rem;" data-tooltip="Change Default Output Directory in Settings">
+                    <Icon Name="settings" Size="12" />
+                </a>
+            </div>
+        </div>
+    </div>
+
+    <!-- Filter, Search, Sort & View Toolbar -->
+    <div class="toolbar">
+        <div class="toolbar-group">
+            <input class="input input-search"
+                   type="search"
+                   placeholder="Search cut scenes by name..."
+                   data-tooltip="Filter cut scenes by filename"
+                   @bind="_searchQuery"
+                   @bind:event="oninput" />
+
+            <div class="filter-pills">
+                <button type="button" class="pill-btn @(_filterMode == "all" ? "active" : "")" data-tooltip="Show all cut scenes" @onclick='() => _filterMode = "all"'>
+                    All (@_clips.Count)
+                </button>
+                <button type="button" class="pill-btn @(_filterMode == "mp4" ? "active" : "")" data-tooltip="Show only MP4 clips" @onclick='() => _filterMode = "mp4"'>
+                    MP4 (@_clips.Count(c => c.Container.Equals("MP4", StringComparison.OrdinalIgnoreCase)))
+                </button>
+                <button type="button" class="pill-btn @(_filterMode == "mkv" ? "active" : "")" data-tooltip="Show only MKV clips" @onclick='() => _filterMode = "mkv"'>
+                    MKV (@_clips.Count(c => c.Container.Equals("MKV", StringComparison.OrdinalIgnoreCase)))
+                </button>
+                @if (_clips.Any(c => c.IsVertical))
+                {
+                    <button type="button" class="pill-btn @(_filterMode == "vertical" ? "active" : "")" data-tooltip="Show only vertical 9:16 Reels/Shorts clips" @onclick='() => _filterMode = "vertical"'>
+                        9:16 Reels (@_clips.Count(c => c.IsVertical))
+                    </button>
+                }
+                @if (_clips.Any(c => !c.IsVertical && !c.IsSquare && c.Width is > 0))
+                {
+                    <button type="button" class="pill-btn @(_filterMode == "widescreen" ? "active" : "")" data-tooltip="Show only widescreen landscape clips" @onclick='() => _filterMode = "widescreen"'>
+                        Widescreen (@_clips.Count(c => !c.IsVertical && !c.IsSquare && c.Width is > 0))
+                    </button>
+                }
+            </div>
+        </div>
+
+        <div class="toolbar-group">
+            <select class="select" @bind="_sortMode" data-tooltip="Sort cut scenes by date, name, size, or duration">
+                <option value="newest">Sort: Newest First</option>
+                <option value="oldest">Sort: Oldest First</option>
+                <option value="name">Sort: Name (A–Z)</option>
+                <option value="size">Sort: Largest File</option>
+                <option value="duration">Sort: Longest Duration</option>
+            </select>
+
+            <div class="clips-view-toggle">
+                <button type="button"
+                        class="nle-chip-btn @(_viewMode == "grid" ? "active" : "")"
+                        data-tooltip="Visual 16:9 thumbnail gallery view"
+                        @onclick='() => _viewMode = "grid"'>
+                    <Icon Name="grid" Size="13" />
+                    <span>Gallery</span>
+                </button>
+                <button type="button"
+                        class="nle-chip-btn @(_viewMode == "list" ? "active" : "")"
+                        data-tooltip="Compact detailed table view"
+                        @onclick='() => _viewMode = "list"'>
+                    <Icon Name="layers" Size="13" />
+                    <span>List</span>
+                </button>
+            </div>
+
+            @if (_clips.Count > 0)
+            {
+                <button type="button"
+                        class="btn @(_selectMode ? "btn-primary" : "btn-secondary") btn-sm"
+                        data-tooltip="Toggle multi-select mode to delete multiple cut scenes at once"
+                        @onclick="ToggleSelectMode">
+                    <Icon Name="check" Size="13" />
+                    <span>@(_selectMode ? $"Selecting ({_selectedFileNames.Count})" : "Select")</span>
+                </button>
+            }
+        </div>
+    </div>
+
+    @if (_selectMode && _selectedFileNames.Count > 0)
+    {
+        <div class="clips-bulk-bar">
+            <span><strong>@_selectedFileNames.Count</strong> scene@(_selectedFileNames.Count == 1 ? "" : "s") selected</span>
+            <div style="display:flex; gap:0.45rem; align-items:center;">
+                <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Select all currently visible clips" @onclick="SelectAllVisible">Select All Visible</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Clear current selection" @onclick="() => _selectedFileNames.Clear()">Clear</button>
+                @if (!_confirmBulkDelete)
+                {
+                    <button type="button" class="btn btn-danger btn-sm" data-tooltip="Delete all selected cut scene files from disk" @onclick="() => _confirmBulkDelete = true">
+                        <Icon Name="trash" Size="13" />
+                        <span>Delete Selected (@_selectedFileNames.Count)</span>
+                    </button>
+                }
+                else
+                {
+                    <button type="button" class="btn btn-danger btn-sm" data-tooltip="Confirm permanent deletion of selected files" @onclick="DeleteSelectedClips">
+                        <Icon Name="trash" Size="13" />
+                        <span>Confirm Delete @_selectedFileNames.Count</span>
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" @onclick="() => _confirmBulkDelete = false">Cancel</button>
+                }
+            </div>
+        </div>
+    }
+
+    var visible = FilteredAndSortedClips;
+    @if (_clips.Count == 0)
+    {
+        <div class="empty-state">
+            <h2>No Cut Scenes Yet</h2>
+            <p>Your output folder <code>@_outputDirectory</code> is empty. Head to Scene Cutter Studio to trim your first scene with burned-in subtitles!</p>
+            <a class="btn btn-primary" href="/cutter" style="margin-top:0.5rem;">
+                <Icon Name="scissors" Size="15" />
+                <span>Open Scene Cutter Studio</span>
+            </a>
+        </div>
+    }
+    else if (visible.Count == 0)
+    {
+        <div class="empty-state">
+            <h2>No Matching Cut Scenes</h2>
+            <p>Try clearing your search filter or switching to <strong>All</strong>.</p>
+            <button type="button" class="btn btn-secondary" @onclick="ClearFilters">Reset Filters</button>
+        </div>
+    }
+    else if (_viewMode == "grid")
+    {
+        <!-- Cinema Reel Visual Card Grid -->
+        <div class="clips-gallery-grid">
+            @foreach (var clip in visible)
+            {
+                var isSelected = _selectedFileNames.Contains(clip.FileName);
+                var isConfirmingDelete = string.Equals(_pendingDeleteFileName, clip.FileName, StringComparison.OrdinalIgnoreCase);
+                var thumbUrl = $"/api/clips/{Uri.EscapeDataString(clip.FileName)}/thumb?v={clip.CreatedAtUtc.Ticks}";
+                var resLabel = FormatHelper.GetResolutionLabel(clip.Width, clip.Height);
+
+                <article class="clip-gallery-card @(isSelected ? "selected" : "")">
+                    <!-- 16:9 Thumbnail Stage -->
+                    <div class="clip-thumb-stage"
+                         data-tooltip="@(_selectMode ? "Click to select or deselect this clip" : $"Click to watch '{clip.FileName}' in Cinema Lightbox")"
+                         @onclick="() => OnCardStageClicked(clip)">
+                        <div class="clip-thumb-fallback">
+                            <Icon Name="clapperboard" Size="32" />
+                        </div>
+                        <img class="clip-thumb-img"
+                             src="@thumbUrl"
+                             alt="@clip.FileName"
+                             loading="lazy"
+                             onerror="this.style.display='none';" />
+
+                        <div class="clip-thumb-badges-top">
+                            <span class="tag tag-info">@clip.Container</span>
+                            @if (!string.IsNullOrWhiteSpace(clip.AspectLabel))
+                            {
+                                <span class="clip-pill-badge @(clip.IsVertical ? "vertical" : "")">@clip.AspectLabel</span>
+                            }
+                            @if (clip.Width is > 0 && clip.Height is > 0)
+                            {
+                                <span class="clip-pill-badge">@resLabel</span>
+                            }
+                        </div>
+
+                        @if (_selectMode)
+                        {
+                            <div class="clip-select-check @(isSelected ? "checked" : "")">
+                                @if (isSelected)
+                                {
+                                    <Icon Name="check" Size="14" />
+                                }
+                            </div>
+                        }
+
+                        @if (clip.DurationSeconds is > 0)
+                        {
+                            <span class="clip-duration-badge">@FormatShortDuration(clip.DurationSeconds.Value)</span>
+                        }
+
+                        @if (!_selectMode)
+                        {
+                            <div class="clip-play-hover">
+                                <span class="clip-play-circle">
+                                    <Icon Name="play" Size="22" />
+                                </span>
+                            </div>
+                        }
+                    </div>
+
+                    <!-- Card Details & Quick Actions -->
+                    <div class="clip-gallery-body">
+                        <div class="clip-gallery-title" data-tooltip="@clip.FileName">
+                            @FormatFriendlyTitle(clip.FileName)
+                        </div>
+                        <div class="clip-gallery-meta">
+                            <span>@FormatHelper.FormatFileSize(clip.FileSizeBytes)</span>
+                            @if (!string.IsNullOrWhiteSpace(clip.VideoCodec))
+                            {
+                                <span>&middot; @FormatHelper.FormatVideoCodec(clip.VideoCodec)</span>
+                            }
+                            @if (clip.Width is > 0 && clip.Height is > 0)
+                            {
+                                <span>&middot; @clip.Width&times;@clip.Height</span>
+                            }
+                            <span>&middot; @clip.CreatedAtUtc.ToLocalTime().ToString("MMM d, HH:mm")</span>
+                        </div>
+
+                        <div class="clip-gallery-actions">
+                            @if (isConfirmingDelete)
+                            {
+                                <span style="font-size:0.74rem; color:#fca5a5; font-weight:650; margin-right:auto;">Delete file?</span>
+                                <button type="button" class="btn btn-danger btn-sm" data-tooltip="Permanently delete this clip from disk" @onclick="() => ConfirmDeleteClip(clip.FileName)">Yes</button>
+                                <button type="button" class="btn btn-secondary btn-sm" @onclick="() => _pendingDeleteFileName = null">No</button>
+                            }
+                            else
+                            {
+                                <button type="button"
+                                        class="btn btn-primary btn-sm"
+                                        style="flex:1;"
+                                        data-tooltip="Play this cut scene in the Cinema Lightbox viewer"
+                                        @onclick="() => OpenTheaterModal(clip)">
+                                    <Icon Name="play" Size="13" />
+                                    <span>Watch</span>
+                                </button>
+                                <button type="button"
+                                        class="btn btn-secondary btn-sm"
+                                        data-tooltip="Rename this cut scene file"
+                                        @onclick="() => OpenTheaterModal(clip, startRename: true)">
+                                    <Icon Name="type" Size="13" />
+                                </button>
+                                <a class="btn btn-secondary btn-sm"
+                                   data-tooltip="Download this cut scene file to your device"
+                                   href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                    <Icon Name="download" Size="13" />
+                                </a>
+                                <button type="button"
+                                        class="btn btn-danger btn-sm"
+                                        data-tooltip="Delete this cut scene from disk"
+                                        @onclick="() => _pendingDeleteFileName = clip.FileName">
+                                    <Icon Name="trash" Size="13" />
+                                </button>
+                            }
+                        </div>
+                    </div>
+                </article>
+            }
+        </div>
+    }
+    else
+    {
+        <!-- Compact List / Table View -->
+        <section class="panel" style="padding:0.5rem 0.85rem;">
+            <div style="overflow-x:auto;">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            @if (_selectMode)
+                            {
+                                <th style="width:36px;"></th>
+                            }
+                            <th>Scene</th>
+                            <th>Duration</th>
+                            <th>Video</th>
+                            <th>Size</th>
+                            <th>Created</th>
+                            <th style="text-align:right;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var clip in visible)
+                        {
+                            var isSelected = _selectedFileNames.Contains(clip.FileName);
+                            var isConfirmingDelete = string.Equals(_pendingDeleteFileName, clip.FileName, StringComparison.OrdinalIgnoreCase);
+                            var thumbUrl = $"/api/clips/{Uri.EscapeDataString(clip.FileName)}/thumb?v={clip.CreatedAtUtc.Ticks}";
+
+                            <tr>
+                                @if (_selectMode)
+                                {
+                                    <td>
+                                        <input type="checkbox" checked="@isSelected" @onchange="() => ToggleSelectFile(clip.FileName)" />
+                                    </td>
+                                }
+                                <td>
+                                    <div style="display:flex; align-items:center; gap:0.7rem;">
+                                        <button type="button"
+                                                class="clip-list-thumb"
+                                                data-tooltip="Watch '@clip.FileName'"
+                                                @onclick="() => OpenTheaterModal(clip)">
+                                            <img src="@thumbUrl" alt="" loading="lazy" onerror="this.style.display='none';" />
+                                            <span class="clip-list-play"><Icon Name="play" Size="12" /></span>
+                                        </button>
+                                        <div style="min-width:0;">
+                                            <div style="font-weight:650;">@FormatFriendlyTitle(clip.FileName)</div>
+                                            <div style="font-size:0.74rem; color:var(--text-muted);" class="nle-mono">@clip.FileName</div>
+                                        </div>
+                                    </div>
+                                </td>
+                                <td class="nle-mono">@(clip.DurationSeconds is > 0 ? FormatShortDuration(clip.DurationSeconds.Value) : "—")</td>
+                                <td>
+                                    <span class="tag tag-info">@clip.Container</span>
+                                    @if (clip.Width is > 0 && clip.Height is > 0)
+                                    {
+                                        <span class="tag tag-neutral">@clip.Width&times;@clip.Height</span>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(clip.AspectLabel))
+                                    {
+                                        <span class="tag @(clip.IsVertical ? "tag-warn" : "tag-neutral")">@clip.AspectLabel</span>
+                                    }
+                                </td>
+                                <td style="white-space:nowrap;">@FormatHelper.FormatFileSize(clip.FileSizeBytes)</td>
+                                <td style="white-space:nowrap; color:var(--text-secondary); font-size:0.8rem;">@clip.CreatedAtUtc.ToLocalTime().ToString("g")</td>
+                                <td style="text-align:right; white-space:nowrap;">
+                                    @if (isConfirmingDelete)
+                                    {
+                                        <button type="button" class="btn btn-danger btn-sm" @onclick="() => ConfirmDeleteClip(clip.FileName)">Confirm</button>
+                                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => _pendingDeleteFileName = null">Cancel</button>
+                                    }
+                                    else
+                                    {
+                                        <button type="button" class="btn btn-primary btn-sm" data-tooltip="Watch clip" @onclick="() => OpenTheaterModal(clip)">
+                                            <Icon Name="play" Size="13" />
+                                            <span>Watch</span>
+                                        </button>
+                                        <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Rename clip" @onclick="() => OpenTheaterModal(clip, startRename: true)">
+                                            <Icon Name="type" Size="13" />
+                                        </button>
+                                        <a class="btn btn-secondary btn-sm" data-tooltip="Download clip" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                            <Icon Name="download" Size="13" />
+                                        </a>
+                                        <button type="button" class="btn btn-danger btn-sm" data-tooltip="Delete clip" @onclick="() => _pendingDeleteFileName = clip.FileName">
+                                            <Icon Name="trash" Size="13" />
+                                        </button>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    }
+}
+
+<!-- Cinema Theater Lightbox Modal (with Reel Next/Prev Navigation & Inline Rename) -->
+@if (_activeClip is not null)
+{
+    var visibleList = FilteredAndSortedClips;
+    var curIdx = visibleList.FindIndex(c => c.FileName.Equals(_activeClip.FileName, StringComparison.OrdinalIgnoreCase));
+    var hasPrev = curIdx > 0;
+    var hasNext = curIdx >= 0 && curIdx < visibleList.Count - 1;
+
+    <div class="modal-backdrop" @onclick="CloseTheaterModal">
+        <div class="modal-card clips-theater-modal" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <div style="display:flex; align-items:center; gap:0.55rem; min-width:0; flex:1;">
+                    @if (_renamingInModal)
+                    {
+                        <input class="input"
+                               style="flex:1; max-width:420px; padding:0.35rem 0.65rem;"
+                               placeholder="Enter new clip name..."
+                               @bind="_renameDraft"
+                               @bind:event="oninput" />
+                        <button type="button" class="btn btn-success btn-sm" data-tooltip="Save the new filename" @onclick="SaveModalRename">
+                            <Icon Name="check" Size="13" />
+                            <span>Save</span>
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="() => _renamingInModal = false">Cancel</button>
+                    }
+                    else
+                    {
+                        <h3 style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                            <Icon Name="clapperboard" Size="18" />
+                            <span>@FormatFriendlyTitle(_activeClip.FileName)</span>
+                        </h3>
+                        <button type="button"
+                                class="btn btn-secondary btn-sm"
+                                data-tooltip="Rename this clip file on disk"
+                                @onclick="StartModalRename">
+                            <Icon Name="type" Size="13" />
+                            <span>Rename</span>
+                        </button>
+                    }
+                </div>
+
+                <div style="display:flex; gap:0.45rem; align-items:center;">
+                    @if (visibleList.Count > 1)
+                    {
+                        <button type="button"
+                                class="btn btn-secondary btn-sm"
+                                disabled="@(!hasPrev)"
+                                data-tooltip="Play previous cut scene in the gallery"
+                                @onclick="() => NavigateTheater(-1)">
+                            <Icon Name="skip-back" Size="13" />
+                        </button>
+                        <span class="nle-mono" style="font-size:0.76rem; color:var(--text-secondary);">@(curIdx + 1) / @visibleList.Count</span>
+                        <button type="button"
+                                class="btn btn-secondary btn-sm"
+                                disabled="@(!hasNext)"
+                                data-tooltip="Play next cut scene in the gallery"
+                                @onclick="() => NavigateTheater(1)">
+                            <Icon Name="skip-forward" Size="13" />
+                        </button>
+                    }
+                    <a class="btn btn-success btn-sm"
+                       data-tooltip="Download this clip file to your device"
+                       href="/api/clips/@Uri.EscapeDataString(_activeClip.FileName)?download=true">
+                        <Icon Name="download" Size="14" />
+                        <span>Download</span>
+                    </a>
+                    <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Close player" @onclick="CloseTheaterModal">
+                        <Icon Name="x" Size="14" />
+                    </button>
+                </div>
+            </div>
+
+            <div class="clips-theater-stage">
+                <video @key="_activeClip.FileName"
+                       controls
+                       autoplay
+                       class="clips-theater-video"
+                       src="/api/clips/@Uri.EscapeDataString(_activeClip.FileName)?v=@_activeClip.CreatedAtUtc.Ticks"></video>
+            </div>
+
+            <div class="clips-theater-footer">
+                <div class="clips-theater-specs">
+                    <span class="tag tag-info">@_activeClip.Container</span>
+                    @if (_activeClip.Width is > 0 && _activeClip.Height is > 0)
+                    {
+                        <span class="tag tag-neutral">@_activeClip.Width&times;@_activeClip.Height (@_activeClip.AspectLabel)</span>
+                    }
+                    @if (_activeClip.DurationSeconds is > 0)
+                    {
+                        <span class="tag tag-ok">@FormatShortDuration(_activeClip.DurationSeconds.Value)</span>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(_activeClip.VideoCodec))
+                    {
+                        <span class="tag tag-neutral">Video: @FormatHelper.FormatVideoCodec(_activeClip.VideoCodec)</span>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(_activeClip.AudioCodec))
+                    {
+                        <span class="tag tag-neutral">Audio: @_activeClip.AudioCodec.ToUpperInvariant()</span>
+                    }
+                    <span class="tag tag-neutral">@FormatHelper.FormatFileSize(_activeClip.FileSizeBytes)</span>
+                    <span style="font-size:0.76rem; color:var(--text-muted);">@_activeClip.CreatedAtUtc.ToLocalTime().ToString("f")</span>
+                </div>
+                <div class="mono-path" style="margin-top:0.5rem;">@_activeClip.FullPath</div>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private bool _loading = true;
+    private bool _scanning;
+    private bool _disposed;
+
+    private string _outputDirectory = string.Empty;
+    private bool _directoryExists;
+    private List<ExportedClipInfo> _clips = [];
+
+    private string _searchQuery = string.Empty;
+    private string _filterMode = "all";
+    private string _sortMode = "newest";
+    private string _viewMode = "grid";
+
+    private bool _selectMode;
+    private bool _confirmBulkDelete;
+    private readonly HashSet<string> _selectedFileNames = new(StringComparer.OrdinalIgnoreCase);
+    private string? _pendingDeleteFileName;
+
+    private ExportedClipInfo? _activeClip;
+    private bool _renamingInModal;
+    private string _renameDraft = string.Empty;
+
+    private string? _bannerMessage;
+    private bool _bannerError;
+
+    private bool HasConfiguredOutputDir => !string.IsNullOrWhiteSpace(_outputDirectory);
+
+    private List<ExportedClipInfo> FilteredAndSortedClips
+    {
+        get
+        {
+            IEnumerable<ExportedClipInfo> q = _clips;
+
+            if (!string.IsNullOrWhiteSpace(_searchQuery))
+            {
+                var term = _searchQuery.Trim();
+                q = q.Where(c => c.FileName.Contains(term, StringComparison.OrdinalIgnoreCase));
+            }
+
+            q = _filterMode switch
+            {
+                "mp4" => q.Where(c => c.Container.Equals("MP4", StringComparison.OrdinalIgnoreCase)),
+                "mkv" => q.Where(c => c.Container.Equals("MKV", StringComparison.OrdinalIgnoreCase)),
+                "vertical" => q.Where(c => c.IsVertical),
+                "widescreen" => q.Where(c => !c.IsVertical && !c.IsSquare && c.Width is > 0),
+                _ => q
+            };
+
+            q = _sortMode switch
+            {
+                "oldest" => q.OrderBy(c => c.CreatedAtUtc),
+                "name" => q.OrderBy(c => c.FileName, StringComparer.OrdinalIgnoreCase),
+                "size" => q.OrderByDescending(c => c.FileSizeBytes),
+                "duration" => q.OrderByDescending(c => c.DurationSeconds ?? 0),
+                _ => q.OrderByDescending(c => c.CreatedAtUtc)
+            };
+
+            return q.ToList();
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        ProgressNotifier.OnProgress += HandleJobProgress;
+        await ScanClipsAsync();
+        _loading = false;
+    }
+
+    private async Task ScanClipsAsync()
+    {
+        if (_scanning) return;
+        _scanning = true;
+        try
+        {
+            var settings = await SettingsService.GetAppSettingsAsync();
+            _outputDirectory = (settings.SceneCutterOutputDirectory ?? string.Empty).Trim();
+
+            // Strict rule: ONLY scan when Default Output Directory for Cut Scenes is configured in Settings
+            if (string.IsNullOrWhiteSpace(_outputDirectory))
+            {
+                _directoryExists = false;
+                _clips = [];
+                return;
+            }
+
+            _directoryExists = Directory.Exists(_outputDirectory);
+            if (!_directoryExists)
+            {
+                _clips = [];
+                return;
+            }
+
+            var scanned = await SceneCutterService.ScanExportedClipsDetailedAsync(_outputDirectory);
+            _clips = scanned.ToList();
+            _selectedFileNames.IntersectWith(_clips.Select(c => c.FileName));
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:CutScenes] Failed to scan cut scenes directory '{Dir}'", _outputDirectory);
+            _bannerMessage = $"Failed to scan output directory: {ex.Message}";
+            _bannerError = true;
+        }
+        finally
+        {
+            _scanning = false;
+        }
+    }
+
+    private void HandleJobProgress(JobProgressUpdate update)
+    {
+        if (_disposed || update.JobType != BackgroundJobType.SceneCut || update.Status != BackgroundJobStatus.Completed)
+            return;
+
+        _ = InvokeAsync(async () =>
+        {
+            await ScanClipsAsync();
+            StateHasChanged();
+        });
+    }
+
+    private void OnCardStageClicked(ExportedClipInfo clip)
+    {
+        if (_selectMode)
+            ToggleSelectFile(clip.FileName);
+        else
+            OpenTheaterModal(clip);
+    }
+
+    private void OpenTheaterModal(ExportedClipInfo clip, bool startRename = false)
+    {
+        _activeClip = clip;
+        _renamingInModal = startRename;
+        _renameDraft = Path.GetFileNameWithoutExtension(clip.FileName);
+    }
+
+    private void CloseTheaterModal()
+    {
+        _activeClip = null;
+        _renamingInModal = false;
+    }
+
+    private void StartModalRename()
+    {
+        if (_activeClip is null) return;
+        _renameDraft = Path.GetFileNameWithoutExtension(_activeClip.FileName);
+        _renamingInModal = true;
+    }
+
+    private async Task SaveModalRename()
+    {
+        if (_activeClip is null) return;
+        var res = SceneCutterService.RenameExportedClip(_activeClip.FileName, _renameDraft, _outputDirectory);
+        _bannerMessage = res.Message;
+        _bannerError = !res.Success;
+
+        if (res.Success && !string.IsNullOrWhiteSpace(res.NewFileName))
+        {
+            _renamingInModal = false;
+            await ScanClipsAsync();
+            _activeClip = _clips.FirstOrDefault(c => c.FileName.Equals(res.NewFileName, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private void NavigateTheater(int delta)
+    {
+        if (_activeClip is null) return;
+        var list = FilteredAndSortedClips;
+        var idx = list.FindIndex(c => c.FileName.Equals(_activeClip.FileName, StringComparison.OrdinalIgnoreCase));
+        var nextIdx = idx + delta;
+        if (nextIdx >= 0 && nextIdx < list.Count)
+        {
+            _activeClip = list[nextIdx];
+            _renamingInModal = false;
+        }
+    }
+
+    private async Task ConfirmDeleteClip(string fileName)
+    {
+        _pendingDeleteFileName = null;
+        if (SceneCutterService.DeleteExportedClip(fileName, _outputDirectory))
+        {
+            if (_activeClip?.FileName.Equals(fileName, StringComparison.OrdinalIgnoreCase) == true)
+                _activeClip = null;
+            _selectedFileNames.Remove(fileName);
+            _bannerMessage = $"Deleted '{fileName}'.";
+            _bannerError = false;
+            await ScanClipsAsync();
+        }
+        else
+        {
+            _bannerMessage = $"Could not delete '{fileName}'.";
+            _bannerError = true;
+        }
+    }
+
+    private void ToggleSelectMode()
+    {
+        _selectMode = !_selectMode;
+        _confirmBulkDelete = false;
+        if (!_selectMode) _selectedFileNames.Clear();
+    }
+
+    private void ToggleSelectFile(string fileName)
+    {
+        _confirmBulkDelete = false;
+        if (!_selectedFileNames.Add(fileName))
+            _selectedFileNames.Remove(fileName);
+    }
+
+    private void SelectAllVisible()
+    {
+        foreach (var c in FilteredAndSortedClips)
+            _selectedFileNames.Add(c.FileName);
+    }
+
+    private async Task DeleteSelectedClips()
+    {
+        var targets = _selectedFileNames.ToList();
+        var deleted = 0;
+        foreach (var name in targets)
+        {
+            if (SceneCutterService.DeleteExportedClip(name, _outputDirectory))
+                deleted++;
+        }
+
+        _selectedFileNames.Clear();
+        _confirmBulkDelete = false;
+        _selectMode = false;
+        _bannerMessage = $"Deleted {deleted} cut scene{(deleted == 1 ? "" : "s")}.";
+        _bannerError = deleted == 0 && targets.Count > 0;
+        await ScanClipsAsync();
+    }
+
+    private void ClearFilters()
+    {
+        _searchQuery = string.Empty;
+        _filterMode = "all";
+    }
+
+    private string FormatTotalDuration()
+    {
+        var totalSec = _clips.Sum(c => c.DurationSeconds ?? 0);
+        return totalSec > 0 ? FormatHelper.FormatDuration(totalSec) : "—";
+    }
+
+    private static string FormatShortDuration(double seconds)
+    {
+        if (seconds < 0) seconds = 0;
+        var ts = TimeSpan.FromSeconds(seconds);
+        return ts.TotalHours >= 1
+            ? $"{(int)ts.TotalHours}:{ts.Minutes:00}:{ts.Seconds:00}"
+            : $"{ts.Minutes}:{ts.Seconds:00}";
+    }
+
+    private static string FormatFriendlyTitle(string fileName) =>
+        Path.GetFileNameWithoutExtension(fileName).Replace('_', ' ').Trim();
+
+    public void Dispose()
+    {
+        _disposed = true;
+        ProgressNotifier.OnProgress -= HandleJobProgress;
+    }
+}

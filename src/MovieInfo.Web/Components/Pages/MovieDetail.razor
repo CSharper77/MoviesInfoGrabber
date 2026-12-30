@@ -90,6 +90,12 @@ else
                 <Icon Name="sliders" Size="15" />
                 <span>Re-Encode Video</span>
             </a>
+            <a class="btn btn-secondary"
+               href="/cutter?movieId=@_movie.Id"
+               data-tooltip="Open Scene Cutter Studio to trim a scene with selected audio and burned-in styled subtitles">
+                <Icon Name="scissors" Size="15" />
+                <span>Cut Scene</span>
+            </a>
             <button class="btn btn-secondary"
                     disabled="@_busy"
                     data-tooltip="Re-scan this file with ffprobe and check for newly added companion .srt subtitles or posters"

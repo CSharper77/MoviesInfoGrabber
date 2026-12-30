@@ -209,6 +209,34 @@ public class BackgroundJobWorker(
                 break;
             }
 
+            case BackgroundJobType.SceneCut when job.SceneCutRequest is not null:
+            {
+                var cutter = scope.ServiceProvider.GetRequiredService<ISceneCutterService>();
+                var lastPct = 2;
+                var pctProg = new InlineProgress<int>(p => Volatile.Write(ref lastPct, p));
+                var msgProg = new InlineProgress<string>(msg =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, Volatile.Read(ref lastPct), msg));
+
+                var result = await cutter.CutSceneAsync(job.SceneCutRequest, pctProg, msgProg, ct);
+                if (!result.Success)
+                {
+                    await ReportAsync(job, BackgroundJobStatus.Failed, 100, result.Message, ct);
+                    break;
+                }
+
+                await ReportAsync(
+                    job,
+                    BackgroundJobStatus.Completed,
+                    100,
+                    result.Message,
+                    ct,
+                    outputClipFileName: job.SceneCutRequest.SaveLocation == SceneSaveLocation.ConfiguredOutputDirectory &&
+                                        !string.IsNullOrWhiteSpace(job.SceneCutRequest.ConfiguredOutputDirectory)
+                        ? result.FileName
+                        : null);
+                break;
+            }
+
             default:
                 await ReportAsync(job, BackgroundJobStatus.Failed, 100, "Invalid job payload.", ct);
                 break;
@@ -259,7 +287,8 @@ public class BackgroundJobWorker(
         BackgroundJobStatus status,
         int percent,
         string message,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? outputClipFileName = null)
     {
         var update = new JobProgressUpdate(
             job.JobId,
@@ -269,7 +298,8 @@ public class BackgroundJobWorker(
             job.Title,
             message,
             Math.Clamp(percent, 0, 100),
-            DateTime.UtcNow);
+            DateTime.UtcNow,
+            OutputClipFileName: outputClipFileName);
 
         if (!jobQueue.UpdateState(update))
             return;

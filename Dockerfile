@@ -30,7 +30,7 @@ RUN dotnet publish src/MovieInfo.Web/MovieInfo.Web.csproj -c Release -o /app/pub
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
 
-# Install ffmpeg, mkvtoolnix, python3 for ffsubsync, and curl for healthchecks
+# Install ffmpeg, mkvtoolnix, python3 for ffsubsync, curl for healthchecks, and English/Arabic fonts for libass burn-in
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     mkvtoolnix \
@@ -39,7 +39,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     ca-certificates \
     curl \
+    fontconfig \
+    fonts-liberation \
+    fonts-dejavu-core \
+    fonts-noto-core \
     && rm -rf /var/lib/apt/lists/*
+
+# Pre-bundle Scene Cutter's English & Arabic Google Fonts (.ttf) so FFmpeg/libass renders them identically even offline
+COPY scripts/bundle-fonts.py /tmp/bundle-fonts.py
+RUN python3 /tmp/bundle-fonts.py \
+    && rm -f /tmp/bundle-fonts.py \
+    && fc-cache -fv
 
 # Install alass binary from Rust build stage
 COPY --from=alass-build /src/target/release/alass-cli /usr/local/bin/alass
@@ -52,7 +62,7 @@ RUN python3 -m venv /opt/ffsubsync \
     && ln -sf /opt/ffsubsync/bin/ffsubsync /usr/local/bin/ffsubsync
 
 # Create default data and media directories
-RUN mkdir -p /data/posters /movies
+RUN mkdir -p /data/posters /data/clips /data/fonts /movies
 
 ENV ASPNETCORE_URLS=http://+:8080 \
     DOTNET_EnableDiagnostics=0 \

@@ -35,6 +35,10 @@ public class SettingsService(
         {
             settings.AutoScanIntervalSeconds = Math.Max(10, settings.AutoScanIntervalSeconds);
             settings.ScannerMaxParallelism = Math.Clamp(settings.ScannerMaxParallelism, 1, 16);
+            settings.SceneCutterDefaultAudioLanguageCode = NormalizeOptionalLanguageCode(settings.SceneCutterDefaultAudioLanguageCode, allowNone: false);
+            settings.SceneCutterDefaultSubtitleLanguageCode = NormalizeOptionalLanguageCode(settings.SceneCutterDefaultSubtitleLanguageCode, allowNone: true);
+            settings.SceneCutterDefaultSubtitleTemplateId = settings.SceneCutterDefaultSubtitleTemplateId is > 0 ? settings.SceneCutterDefaultSubtitleTemplateId : null;
+            settings.SceneCutterOutputDirectory = (settings.SceneCutterOutputDirectory ?? string.Empty).Trim();
             db.AppSettings.Add(settings);
         }
         else
@@ -52,6 +56,10 @@ public class SettingsService(
             existing.DefaultSyncEngine = settings.DefaultSyncEngine;
             existing.KeepOriginalBackup = settings.KeepOriginalBackup;
             existing.DeleteLooseSrtAfterMux = settings.DeleteLooseSrtAfterMux;
+            existing.SceneCutterDefaultAudioLanguageCode = NormalizeOptionalLanguageCode(settings.SceneCutterDefaultAudioLanguageCode, allowNone: false);
+            existing.SceneCutterDefaultSubtitleLanguageCode = NormalizeOptionalLanguageCode(settings.SceneCutterDefaultSubtitleLanguageCode, allowNone: true);
+            existing.SceneCutterDefaultSubtitleTemplateId = settings.SceneCutterDefaultSubtitleTemplateId is > 0 ? settings.SceneCutterDefaultSubtitleTemplateId : null;
+            existing.SceneCutterOutputDirectory = (settings.SceneCutterOutputDirectory ?? string.Empty).Trim();
             existing.FfmpegPath = string.IsNullOrWhiteSpace(settings.FfmpegPath) ? "ffmpeg" : settings.FfmpegPath.Trim();
             existing.FfprobePath = string.IsNullOrWhiteSpace(settings.FfprobePath) ? "ffprobe" : settings.FfprobePath.Trim();
             existing.MkvMergePath = string.IsNullOrWhiteSpace(settings.MkvMergePath) ? "mkvmerge" : settings.MkvMergePath.Trim();
@@ -165,6 +173,19 @@ public class SettingsService(
         logger?.LogInformation("[Settings] Deleted media library path #{Id} ('{Path}') and purged {MovieCount} movie(s) from database.",
             id, entity.Path, moviesToRemove.Count);
         return moviesToRemove.Count;
+    }
+
+    private static string NormalizeOptionalLanguageCode(string? raw, bool allowNone)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+
+        var trimmed = raw.Trim();
+        if (allowNone && string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase))
+            return "none";
+
+        var iso = LanguageCodes.NormalizeToIso1(trimmed);
+        return iso == "und" ? string.Empty : iso;
     }
 
     private static string NormalizeDirectoryPrefix(string path)

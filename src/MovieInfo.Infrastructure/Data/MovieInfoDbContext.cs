@@ -14,6 +14,7 @@ public class MovieInfoDbContext(DbContextOptions<MovieInfoDbContext> options) : 
     public DbSet<MovieAudioTrack> MovieAudioTracks => Set<MovieAudioTrack>();
     public DbSet<MovieSubtitleTrack> MovieSubtitleTracks => Set<MovieSubtitleTrack>();
     public DbSet<BackgroundJobRecord> BackgroundJobs => Set<BackgroundJobRecord>();
+    public DbSet<SubtitleStyleTemplate> SubtitleStyleTemplates => Set<SubtitleStyleTemplate>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -68,5 +69,10 @@ public class MovieInfoDbContext(DbContextOptions<MovieInfoDbContext> options) : 
         modelBuilder.Entity<MovieAudioTrack>(entity => entity.HasKey(e => e.Id));
         modelBuilder.Entity<MovieSubtitleTrack>(entity => entity.HasKey(e => e.Id));
         modelBuilder.Entity<BackgroundJobRecord>(entity => entity.HasKey(e => e.Id));
+        modelBuilder.Entity<SubtitleStyleTemplate>(entity =>
+        {
+            entity.HasKey(e => e.Id);
+            entity.HasIndex(e => e.Name).IsUnique();
+        });
     }
 }

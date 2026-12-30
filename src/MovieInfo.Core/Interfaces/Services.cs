@@ -61,7 +61,8 @@ public interface IMediaInspector
     Task<string?> ExtractSubtitleAsVttAsync(
         string mediaFilePath,
         int subtitleStreamIndex,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        int? subtitleTrackOrder = null);
 }
 
 public interface IMkvMuxer
@@ -202,6 +203,54 @@ public interface IVideoTranscoder
         CancellationToken cancellationToken = default);
 }
 
+public interface ISubtitleTemplateService
+{
+    Task<List<SubtitleStyleTemplate>> GetTemplatesAsync(CancellationToken cancellationToken = default);
+    Task<SubtitleStyleTemplate> SaveTemplateAsync(SubtitleStyleTemplate template, CancellationToken cancellationToken = default);
+    Task<bool> DeleteTemplateAsync(int id, CancellationToken cancellationToken = default);
+}
+
+public interface ISceneCutterService
+{
+    IReadOnlyList<FontOption> GetAvailableFonts();
+    Task<FontOption> SaveCustomFontAsync(string fileName, Stream fontStream, CancellationToken cancellationToken = default);
+    Task<List<SubtitleCueItem>> GetSubtitleCuesAsync(int subtitleTrackId, CancellationToken cancellationToken = default);
+    Task<SceneCutResult> CutSceneAsync(
+        SceneCutRequest request,
+        IProgress<int>? progressPercent = null,
+        IProgress<string>? statusMessage = null,
+        CancellationToken cancellationToken = default);
+    IReadOnlyList<ExportedClipInfo> GetExportedClips(string? configuredOutputDirectory = null);
+    Task<IReadOnlyList<ExportedClipInfo>> ScanExportedClipsDetailedAsync(
+        string? configuredOutputDirectory,
+        CancellationToken cancellationToken = default);
+    Task<string?> GetOrCreateClipThumbnailAsync(
+        string fileName,
+        string? configuredOutputDirectory,
+        CancellationToken cancellationToken = default);
+    (bool Success, string? NewFileName, string Message) RenameExportedClip(
+        string fileName,
+        string newBaseName,
+        string? configuredOutputDirectory);
+    (int Width, int Height) GetOutputDimensions(
+        int sourceWidth,
+        int sourceHeight,
+        TranscodeResolution targetResolution,
+        SceneAspectRatio aspectRatio);
+    string GetTargetOutputPath(
+        SceneSaveLocation saveLocation,
+        string sourceMediaPath,
+        string outputFileName,
+        string movieTitle,
+        double startSeconds,
+        double endSeconds,
+        SceneOutputFormat outputFormat,
+        string? configuredOutputDirectory = null);
+    string? ResolveClipFilePath(string fileName, string? configuredOutputDirectory = null);
+    bool DeleteExportedClip(string fileName, string? configuredOutputDirectory = null);
+    string? ResolveCustomFontFilePath(string fileName);
+}
+
 public record BackgroundJobRequest(
     Guid JobId,
     BackgroundJobType JobType,
@@ -212,7 +261,8 @@ public record BackgroundJobRequest(
     MkvMuxRequest? MuxRequest = null,
     List<string>? IncrementalAddedFiles = null,
     List<int>? IncrementalDeletedMovieIds = null,
-    VideoTranscodeRequest? TranscodeRequest = null);
+    VideoTranscodeRequest? TranscodeRequest = null,
+    SceneCutRequest? SceneCutRequest = null);
 
 public interface IJobProgressNotifier
 {

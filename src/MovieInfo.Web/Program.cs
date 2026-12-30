@@ -323,6 +323,82 @@ app.MapGet("/api/subtitles/{subtitleId:int}/vtt", async (
     return Results.Text(vtt, "text/vtt; charset=utf-8", Encoding.UTF8);
 });
 
+// Structured subtitle cue list for Scene Cutter timeline visualization & live WYSIWYG subtitle overlay
+app.MapGet("/api/subtitles/{subtitleId:int}/cues", async (
+    int subtitleId,
+    ISceneCutterService sceneCutter,
+    HttpContext httpContext,
+    CancellationToken ct) =>
+{
+    var cues = await sceneCutter.GetSubtitleCuesAsync(subtitleId, ct);
+    httpContext.Response.Headers.CacheControl = "no-store, no-cache";
+    return Results.Ok(cues);
+});
+
+// Stream or download exported scene clips (served from configured Scene Cutter output directory)
+app.MapGet("/api/clips/{fileName}", async (
+    string fileName,
+    bool? download,
+    ISceneCutterService sceneCutter,
+    ISettingsService settingsService,
+    HttpContext httpContext,
+    CancellationToken ct) =>
+{
+    var settings = await settingsService.GetAppSettingsAsync(ct);
+    var fullPath = sceneCutter.ResolveClipFilePath(fileName, settings.SceneCutterOutputDirectory);
+    if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+        return Results.NotFound();
+
+    var contentType = Path.GetExtension(fullPath).ToLowerInvariant() switch
+    {
+        ".mkv" => "video/x-matroska",
+        ".webm" => "video/webm",
+        ".mov" => "video/quicktime",
+        _ => "video/mp4"
+    };
+
+    if (download == true)
+    {
+        return Results.File(fullPath, contentType, Path.GetFileName(fullPath), enableRangeProcessing: true);
+    }
+
+    httpContext.Response.Headers.CacheControl = "no-cache";
+    return Results.File(fullPath, contentType, enableRangeProcessing: true);
+});
+
+// Extracted frame thumbnail for Cut Scenes Gallery cards
+app.MapGet("/api/clips/{fileName}/thumb", async (
+    string fileName,
+    ISceneCutterService sceneCutter,
+    ISettingsService settingsService,
+    HttpContext httpContext,
+    CancellationToken ct) =>
+{
+    var settings = await settingsService.GetAppSettingsAsync(ct);
+    var thumbPath = await sceneCutter.GetOrCreateClipThumbnailAsync(fileName, settings.SceneCutterOutputDirectory, ct);
+    if (string.IsNullOrWhiteSpace(thumbPath) || !File.Exists(thumbPath))
+        return Results.NotFound();
+
+    httpContext.Response.Headers.CacheControl = "public, max-age=86400";
+    return Results.File(thumbPath, "image/jpeg");
+});
+
+// Serve custom uploaded .ttf/.otf fonts for browser live WYSIWYG preview
+app.MapGet("/api/cutter/fonts/{fileName}", (
+    string fileName,
+    ISceneCutterService sceneCutter) =>
+{
+    var fullPath = sceneCutter.ResolveCustomFontFilePath(fileName);
+    if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+        return Results.NotFound();
+
+    var contentType = fullPath.EndsWith(".otf", StringComparison.OrdinalIgnoreCase)
+        ? "font/otf"
+        : "font/ttf";
+
+    return Results.File(fullPath, contentType);
+});
+
 // Browser-compatible video preview stream endpoint
 app.MapGet("/api/media/{movieId:int}/stream", async (
     int movieId,
@@ -337,7 +413,10 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
 {
     var log = loggerFactory.CreateLogger("MovieInfo.MediaStream");
     await using var db = await dbFactory.CreateDbContextAsync(ct);
-    var movie = await db.Movies.AsNoTracking().FirstOrDefaultAsync(m => m.Id == movieId, ct);
+    var movie = await db.Movies
+        .AsNoTracking()
+        .Include(m => m.AudioTracks)
+        .FirstOrDefaultAsync(m => m.Id == movieId, ct);
     if (movie is null || !File.Exists(movie.FilePath))
     {
         log.LogWarning("Stream requested for missing movie #{MovieId}", movieId);
@@ -350,9 +429,10 @@ app.MapGet("/api/media/{movieId:int}/stream", async (
     var startSeconds = Math.Max(0, start ?? 0);
     var audioIdx = Math.Max(0, audioTrack ?? 0);
 
-    // Direct range streaming for browser-native MP4/H.264 when starting at 0 with default audio track
+    // Direct range streaming only for single-audio browser-native MP4/H.264 when starting at 0
     if (startSeconds == 0 &&
         audioIdx == 0 &&
+        movie.AudioTracks.Count <= 1 &&
         string.Equals(movie.Container, "mp4", StringComparison.OrdinalIgnoreCase) &&
         string.Equals(movie.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase))
     {

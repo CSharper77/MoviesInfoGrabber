@@ -12,3 +12,5 @@ movies/
 *.db-wal
 *.user
 *.suo
+__pycache__/
+*.pyc

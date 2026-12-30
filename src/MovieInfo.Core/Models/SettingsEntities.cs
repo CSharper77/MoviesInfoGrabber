@@ -27,6 +27,12 @@ public class AppSettings
     public bool KeepOriginalBackup { get; set; } = false;
     public bool DeleteLooseSrtAfterMux { get; set; } = true;
 
+    // Scene Cutter Studio Defaults
+    public string SceneCutterDefaultAudioLanguageCode { get; set; } = string.Empty;    // "" = movie default
+    public string SceneCutterDefaultSubtitleLanguageCode { get; set; } = string.Empty; // "" = movie default, "none" = clean cut
+    public int? SceneCutterDefaultSubtitleTemplateId { get; set; }                     // null = auto (Cinema Classic / Arabic Cinema)
+    public string SceneCutterOutputDirectory { get; set; } = string.Empty;             // "" = save alongside the movie
+
     // Optional CLI overrides (empty = resolve from PATH)
     public string FfmpegPath { get; set; } = "ffmpeg";
     public string FfprobePath { get; set; } = "ffprobe";

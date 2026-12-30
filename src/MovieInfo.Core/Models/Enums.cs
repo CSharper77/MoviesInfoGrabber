@@ -37,7 +37,8 @@ public enum BackgroundJobType
     SubtitleSync = 3,
     MkvCompile = 4,
     PosterFetch = 5,
-    VideoTranscode = 6
+    VideoTranscode = 6,
+    SceneCut = 7
 }
 
 public enum BackgroundJobStatus

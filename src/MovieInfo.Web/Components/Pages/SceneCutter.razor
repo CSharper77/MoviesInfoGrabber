@@ -1,0 +1,2657 @@
+@page "/cutter"
+@using System.Globalization
+@using Microsoft.AspNetCore.Components.Web.Virtualization
+@implements IAsyncDisposable
+@inject MovieQueryService MovieQueries
+@inject ISettingsService SettingsService
+@inject ISubtitleTemplateService TemplateService
+@inject ISceneCutterService SceneCutterService
+@inject IVideoTranscoder Transcoder
+@inject IBackgroundJobQueue JobQueue
+@inject IJobProgressNotifier ProgressNotifier
+@inject IMediaStreamRegistry MediaStreamRegistry
+@inject IJSRuntime JS
+@inject ILogger<SceneCutter> Logger
+
+<PageTitle>Scene Cutter Studio — MovieInfo</PageTitle>
+
+<div id="scene-cutter-root" class="nle-studio">
+    <!-- Top Studio Header Bar -->
+    <div class="nle-topbar">
+        <div class="nle-topbar-left">
+            <div class="nle-brand-badge">
+                <Icon Name="scissors" Size="18" />
+                <span>Scene Cutter Studio</span>
+            </div>
+
+            @if (_allMovies.Count > 0)
+            {
+                <div class="nle-movie-picker">
+                    <input class="input nle-movie-filter"
+                           type="search"
+                           placeholder="Filter movies..."
+                           data-tooltip="Type a movie title or year to filter the movie dropdown"
+                           @bind="_movieFilter"
+                           @bind:event="oninput" />
+                    <select class="select nle-movie-select"
+                            value="@_selectedMovieId"
+                            disabled="@_switchingMovie"
+                            data-tooltip="Switch the active movie — reloads video preview, audio tracks, and subtitles"
+                            @onchange="OnMovieChangedAsync">
+                        @{
+                            var filteredList = FilteredMovies.ToList();
+                            var selectedInList = _selectedMovieId > 0 && filteredList.Any(m => m.Id == _selectedMovieId);
+                        }
+                        <option value="0" selected="@(_selectedMovieId == 0)">
+                            @(_selectedMovieId == 0 ? "— Select a movie to cut —" : "— Clear selection (Start from scratch) —")
+                        </option>
+                        @if (_selectedMovieId > 0 && !selectedInList && filteredList.Count > 0)
+                        {
+                            <option value="@_selectedMovieId" selected="selected">— @filteredList.Count matching movie(s) — select one —</option>
+                        }
+                        @foreach (var m in filteredList)
+                        {
+                            <option value="@m.Id" selected="@(m.Id == _selectedMovieId)">
+                                @m.Title @(m.Year is not null ? $"({m.Year})" : "") · @(m.ResolutionLabel ?? "?") · @FormatHelper.FormatDuration(m.DurationSeconds)
+                            </option>
+                        }
+                    </select>
+                </div>
+            }
+
+            @if (_selectedMovie is not null)
+            {
+                <a class="btn btn-secondary btn-sm"
+                   href="/movies/@_selectedMovie.Id"
+                   data-tooltip="Open this movie's inspection & MKV detail page">
+                    <Icon Name="film" Size="13" />
+                    <span>Movie Info</span>
+                </a>
+                <button type="button"
+                        class="btn btn-secondary btn-sm"
+                        disabled="@_switchingMovie"
+                        data-tooltip="Reset everything and start a brand-new cut session with nothing selected"
+                        @onclick="StartFromScratchAsync">
+                    <Icon Name="rotate-ccw" Size="13" />
+                    <span>Start From Scratch</span>
+                </button>
+            }
+        </div>
+
+        <div class="nle-topbar-right">
+            @if (_selectedMovie is not null)
+            {
+                <div class="nle-range-pill" data-tooltip="Active cut window: Start (IN), End (OUT), and total duration of the exported scene">
+                    <span class="nle-pill-in">IN @AssSubtitleGenerator.FormatTimecode(_inSeconds)</span>
+                    <span class="nle-pill-arrow">&rarr;</span>
+                    <span class="nle-pill-out">OUT @AssSubtitleGenerator.FormatTimecode(_outSeconds)</span>
+                    <span class="nle-pill-dur">@FormatClipDuration(_outSeconds - _inSeconds)</span>
+                </div>
+
+                <button type="button"
+                        class="btn btn-primary nle-render-cta"
+                        disabled="@(_rendering || _outSeconds - _inSeconds < 0.2)"
+                        data-tooltip="Cut selected scene with chosen audio track and burn in styled subtitles"
+                        @onclick="QueueRenderClipAsync">
+                    <Icon Name="scissors" Size="15" />
+                    <span>@(_rendering ? "Rendering..." : "Export Burned Clip")</span>
+                </button>
+            }
+        </div>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(_statusMessage))
+    {
+        <div class="alert @(_statusError ? "alert-danger" : "alert-success") nle-alert">
+            <span>@_statusMessage</span>
+            @if (!string.IsNullOrWhiteSpace(_lastCompletedClipFileName))
+            {
+                <div style="display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Play the exported clip right in your browser to inspect the burned-in subtitles" @onclick="() => OpenClipPreviewModal(_lastCompletedClipFileName!)">
+                        <Icon Name="play" Size="13" />
+                        <span>Watch Clip</span>
+                    </button>
+                    <a class="btn btn-success btn-sm" data-tooltip="Download the exported clip file to your device" href="/api/clips/@Uri.EscapeDataString(_lastCompletedClipFileName!)?download=true">
+                        <Icon Name="download" Size="13" />
+                        <span>Download</span>
+                    </a>
+                </div>
+            }
+        </div>
+    }
+
+    @if (_activeRenderJob is not null && _activeRenderJob.Status is BackgroundJobStatus.Queued or BackgroundJobStatus.Running)
+    {
+        <div class="nle-inline-progress">
+            <span class="tag tag-info">@_activeRenderJob.Status</span>
+            <strong style="font-size:0.84rem;">@_activeRenderJob.Title</strong>
+            <span style="font-size:0.8rem; color:var(--text-secondary); flex:1;">@_activeRenderJob.Message</span>
+            <div class="progress-track" style="width:200px;">
+                <div class="progress-fill" style="width:@(_activeRenderJob.ProgressPercent)%"></div>
+            </div>
+            <span class="nle-mono" style="font-size:0.8rem; min-width:36px; text-align:right;">@_activeRenderJob.ProgressPercent%</span>
+            <button type="button" class="btn btn-danger btn-sm" data-tooltip="Stop the currently running clip render job" @onclick="CancelActiveRender">
+                <Icon Name="stop" Size="13" />
+                <span>Cancel</span>
+            </button>
+        </div>
+    }
+
+    @if (_loading)
+    {
+        <div class="empty-state"><h2>Loading Scene Cutter Studio...</h2></div>
+    }
+    else if (_allMovies.Count == 0)
+    {
+        <div class="empty-state">
+            <h2>No movies in library</h2>
+            <p>Scan a media folder from the <a href="/" style="text-decoration:underline;">Movies Dashboard</a> first to start cutting scenes.</p>
+        </div>
+    }
+    else if (_selectedMovie is null)
+    {
+        <!-- Clean First-Run / Start-From-Scratch Studio Launcher -->
+        <div class="nle-launcher">
+            <div class="nle-launcher-hero">
+                <div class="nle-launcher-icon">
+                    <Icon Name="scissors" Size="28" />
+                </div>
+                <div>
+                    <h2>Start a New Scene Cut</h2>
+                    <p class="subtitle-muted">
+                        Choose a movie below (or from the top selector) to open the video monitor, pick audio &amp; subtitle tracks, style your burn-in captions, and trim your scene.
+                    </p>
+                </div>
+                <div class="nle-launcher-search">
+                    <input class="input"
+                           type="search"
+                           style="min-width:240px;"
+                           placeholder="Search movies by title or year..."
+                           data-tooltip="Filter your movie library by title or release year"
+                           @bind="_movieFilter"
+                           @bind:event="oninput" />
+                </div>
+            </div>
+
+            <div class="nle-launcher-grid">
+                @foreach (var m in FilteredMovies)
+                {
+                    var cacheBust = m.PosterUpdatedAtUtc?.Ticks ?? m.LastScannedAtUtc.Ticks;
+                    <button type="button"
+                            class="nle-launcher-card"
+                            disabled="@_switchingMovie"
+                            data-tooltip="Open '@m.Title' in Scene Cutter Studio"
+                            @onclick="() => LoadMovieAsync(m.Id, isMovieSwitch: true)">
+                        <div class="nle-launcher-poster">
+                            @if (m.HasAnyPoster)
+                            {
+                                <img src="/api/posters/@m.Id?v=@cacheBust" alt="@m.Title" loading="lazy" />
+                            }
+                            else
+                            {
+                                <div class="nle-launcher-no-poster">
+                                    <Icon Name="film" Size="28" />
+                                </div>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(m.ResolutionLabel))
+                            {
+                                <span class="nle-launcher-res">@m.ResolutionLabel</span>
+                            }
+                        </div>
+                        <div class="nle-launcher-body">
+                            <div class="nle-launcher-title" title="@m.Title">@m.Title</div>
+                            <div class="nle-launcher-meta">
+                                @if (m.Year is not null)
+                                {
+                                    <span>@m.Year</span>
+                                    <span>&middot;</span>
+                                }
+                                <span>@FormatHelper.FormatDuration(m.DurationSeconds)</span>
+                            </div>
+                            <div class="nle-launcher-tags">
+                                <span class="tag tag-neutral">@m.AudioTracks.Count Audio</span>
+                                <span class="tag @(m.SubtitleTracks.Count > 0 ? "tag-info" : "tag-neutral")">@m.SubtitleTracks.Count Subs</span>
+                            </div>
+                        </div>
+                    </button>
+                }
+            </div>
+
+            @if (_exportedClips.Count > 0)
+            {
+                <div class="panel" style="margin-top:1.25rem; margin-bottom:0;">
+                    <div class="panel-header" style="margin-bottom:0.75rem;">
+                        <h2><Icon Name="film" Size="17" /> Recent Exported Clips (@_exportedClips.Count)</h2>
+                        <button type="button" class="btn btn-secondary btn-sm" @onclick="RefreshExportedClips">Refresh</button>
+                    </div>
+                    <div class="nle-clips-list">
+                        @foreach (var clip in _exportedClips.Take(6))
+                        {
+                            <div class="nle-clip-card">
+                                <div class="nle-clip-info">
+                                    <div class="nle-clip-name" title="@clip.FileName">@clip.FileName</div>
+                                    <div class="nle-clip-meta">
+                                        <span class="tag tag-info">@clip.Container</span>
+                                        <span>@FormatHelper.FormatFileSize(clip.FileSizeBytes)</span>
+                                        <span>&middot; @clip.CreatedAtUtc.ToLocalTime().ToString("g")</span>
+                                    </div>
+                                </div>
+                                <div class="nle-clip-actions">
+                                    <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Play this exported clip in a preview modal" @onclick="() => OpenClipPreviewModal(clip.FileName)">
+                                        <Icon Name="play" Size="13" />
+                                    </button>
+                                    <a class="btn btn-primary btn-sm" data-tooltip="Download this clip to your computer" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                        <Icon Name="download" Size="13" />
+                                    </a>
+                                    <button type="button" class="btn btn-danger btn-sm" data-tooltip="Permanently delete this clip from the Clips Library" @onclick="() => DeleteClip(clip.FileName)">
+                                        <Icon Name="trash" Size="13" />
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                    </div>
+                </div>
+            }
+        </div>
+    }
+    else
+    {
+        <!-- Main NLE 2-Column Workspace (keyed by movie ID so video, timeline, sliders & tracks fully reset on movie switch) -->
+        <div class="nle-workspace" @key="_selectedMovie.Id">
+            <!-- LEFT COLUMN: Cinema Program Monitor + Multi-Track Timeline + Precision Controls -->
+            <div class="nle-main-col">
+                <!-- Cinema Program Monitor -->
+                <div class="nle-monitor-shell">
+                    <div class="nle-monitor-hud">
+                        <div class="nle-hud-group">
+                            <span class="nle-hud-badge" data-tooltip="Planned output video resolution, aspect ratio framing, container format, and fade settings">
+                                <Icon Name="film" Size="12" />
+                                @LiveOutputHudLabel
+                            </span>
+                            <span class="nle-hud-badge nle-hud-audio" data-tooltip="Currently active audio track used for both live preview and final export">
+                                <Icon Name="volume" Size="12" />
+                                @SelectedAudioLabel
+                            </span>
+                            <span class="nle-hud-badge nle-hud-sub" data-tooltip="Currently active subtitle track that will be burned into the cut video">
+                                <Icon Name="captions" Size="12" />
+                                @if (_loadingSubtitleTrack)
+                                {
+                                    <span>Loading subtitle...</span>
+                                }
+                                else
+                                {
+                                    <span>@SelectedSubtitleLabel</span>
+                                }
+                            </span>
+                        </div>
+                        <div class="nle-hud-group">
+                            <span class="nle-hud-label">Overlay:</span>
+                            <select class="select nle-mini-select"
+                                    value="@_samplePreviewMode"
+                                    data-tooltip="Choose whether the monitor shows real cues from the selected subtitle track or sample English/Arabic text for styling"
+                                    @onchange="OnSamplePreviewModeChangedAsync">
+                                <option value="auto">Real Subtitle</option>
+                                <option value="en">Sample English</option>
+                                <option value="ar">Sample Arabic (عربي)</option>
+                                <option value="both">Sample EN + AR</option>
+                            </select>
+                            <label class="nle-hud-toggle" data-tooltip="When paused between dialogue lines, display the nearest real cue from the selected subtitle so you can style text anytime">
+                                <input type="checkbox" checked="@_showSampleOnSilence" @onchange="OnShowSampleOnSilenceChangedAsync" />
+                                <span>Ghost Sample</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="nle-stage">
+                        <video id="nle-video-player" class="nle-video" playsinline preload="auto"></video>
+
+                        <!-- Aspect Ratio Framing Curtain Guide (visibility controlled via CSS .visible class) -->
+                        <div class="nle-aspect-mask">
+                            <div class="nle-aspect-window"></div>
+                        </div>
+
+                        <!-- Broadcast Safe Area Guides (90% Action / 80% Title) -->
+                        <div class="nle-safe-guides">
+                            <div class="nle-safe-action"></div>
+                            <div class="nle-safe-title"></div>
+                            <div class="nle-safe-crosshair-h"></div>
+                            <div class="nle-safe-crosshair-v"></div>
+                        </div>
+
+                        <!-- Live WYSIWYG Subtitle Burn-In Overlay -->
+                        <div class="nle-sub-overlay">
+                            <div class="nle-sub-cinema-bar"></div>
+                            <div class="nle-sub-text"></div>
+                        </div>
+
+                        <!-- Transient Live Feedback Toast on Monitor -->
+                        <div class="nle-monitor-toast"></div>
+
+                        <!-- Loading spinner overlay -->
+                        <div class="nle-loading @((_loadingSubtitleTrack || _switchingMovie) ? "visible" : "")">
+                            <Icon Name="refresh" Size="20" CssClass="icon-spin" />
+                            <span>@(_switchingMovie ? $"Loading {_selectedMovie.Title}..." : _loadingSubtitleTrack ? "Loading subtitle track..." : "Loading preview stream...")</span>
+                        </div>
+                    </div>
+
+                    <!-- Pro Transport Controls Bar -->
+                    <div class="nle-transport">
+                        <div class="nle-transport-group">
+                            <button type="button" class="nle-tbtn" data-tooltip="Jump playhead to Cut Start / IN point (Shortcut: [)" @onclick="JumpToInAsync">
+                                <Icon Name="skip-back" Size="14" />
+                            </button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Step backward 5 seconds (Ctrl + Left Arrow)" @onclick="() => StepByAsync(-5)">-5s</button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Step backward 1 second (Left Arrow or J)" @onclick="() => StepByAsync(-1)">-1s</button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Step backward 0.1 seconds for frame-level precision (Shift + Left Arrow)" @onclick="() => StepByAsync(-0.1)">-.1</button>
+                            <button type="button" class="nle-tbtn nle-play-btn nle-tbtn-primary" data-tooltip="Play or Pause preview playback (Space or K)" @onclick="TogglePlayAsync">
+                                <span class="nle-glyph">&#9654;</span>
+                            </button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Step forward 0.1 seconds for frame-level precision (Shift + Right Arrow)" @onclick="() => StepByAsync(0.1)">+.1</button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Step forward 1 second (Right Arrow or L)" @onclick="() => StepByAsync(1)">+1s</button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Step forward 5 seconds (Ctrl + Right Arrow)" @onclick="() => StepByAsync(5)">+5s</button>
+                            <button type="button" class="nle-tbtn" data-tooltip="Jump playhead to Cut End / OUT point (Shortcut: ])" @onclick="JumpToOutAsync">
+                                <Icon Name="skip-forward" Size="14" />
+                            </button>
+                        </div>
+
+                        <div class="nle-timecode-display" data-tooltip="Current playhead position / Total movie duration (HH:MM:SS.mmm)">
+                            <span class="nle-tc-current">@AssSubtitleGenerator.FormatTimecode(_playheadSeconds)</span>
+                            <span class="nle-tc-sep">/</span>
+                            <span class="nle-tc-total">@AssSubtitleGenerator.FormatTimecode(MovieDuration)</span>
+                        </div>
+
+                        <div class="nle-transport-group">
+                            <button type="button"
+                                    class="nle-tbtn @(_loopRegion ? "active" : "")"
+                                    data-tooltip="Automatically loop playback from IN to OUT so you can review your cut and subtitle timing continuously"
+                                    @onclick="ToggleLoopRegionAsync">
+                                <Icon Name="repeat" Size="14" />
+                                <span>Loop</span>
+                            </button>
+                            <button type="button"
+                                    class="nle-tbtn @(_showSafeGuides ? "active" : "")"
+                                    data-tooltip="Toggle broadcast 90% Action-Safe and 80% Title-Safe alignment guides on the preview monitor"
+                                    @onclick="ToggleSafeGuidesAsync">
+                                <Icon Name="grid" Size="14" />
+                            </button>
+                            <select class="select nle-speed-select"
+                                    value="@_playbackRateStr"
+                                    data-tooltip="Adjust preview playback speed (0.5x slow-motion for tight cuts up to 2.0x fast review; does not change exported speed)"
+                                    @onchange="OnPlaybackRateChangedAsync">
+                                <option value="0.5">0.5x</option>
+                                <option value="0.75">0.75x</option>
+                                <option value="1">1.0x</option>
+                                <option value="1.25">1.25x</option>
+                                <option value="1.5">1.5x</option>
+                                <option value="2">2.0x</option>
+                            </select>
+                            <button type="button" class="nle-tbtn nle-mute-btn" data-tooltip="Mute or unmute monitor preview audio (does not mute the exported clip)">&#128266;</button>
+                            <input type="range" class="nle-volume" min="0" max="1" step="0.05" value="1" data-tooltip="Adjust preview monitor volume (does not affect exported audio volume)" />
+                            <button type="button" class="nle-tbtn" data-tooltip="Expand the preview monitor and subtitle overlay to fullscreen" @onclick="ToggleFullscreenAsync">
+                                <Icon Name="maximize" Size="14" />
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Interactive NLE Multi-Track Timeline -->
+                <div class="nle-timeline-panel">
+                    <div class="nle-timeline-toolbar">
+                        <div class="nle-tl-actions">
+                            <button type="button" class="btn btn-sm nle-btn-in" data-tooltip="Set the scene Cut Start (IN) marker to the current playhead timestamp (Shortcut: I)" @onclick="MarkInAtPlayheadAsync">
+                                <span>[ Set In (I)</span>
+                            </button>
+                            <button type="button" class="btn btn-sm nle-btn-out" data-tooltip="Set the scene Cut End (OUT) marker to the current playhead timestamp (Shortcut: O)" @onclick="MarkOutAtPlayheadAsync">
+                                <span>] Set Out (O)</span>
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Jump to the IN marker and play through to OUT to preview your exact cut (Shortcut: P)" @onclick="PreviewCutRegionAsync">
+                                <Icon Name="play" Size="12" />
+                                <span>Preview Cut</span>
+                            </button>
+                            <span class="nle-tl-divider"></span>
+                            <span class="nle-tl-hint-label">Quick Length:</span>
+                            <button type="button" class="nle-chip-btn" data-tooltip="Set OUT point to 15 seconds after the current IN point" @onclick="() => ApplyQuickDurationAsync(15)">15s</button>
+                            <button type="button" class="nle-chip-btn" data-tooltip="Set OUT point to 30 seconds after the current IN point" @onclick="() => ApplyQuickDurationAsync(30)">30s</button>
+                            <button type="button" class="nle-chip-btn" data-tooltip="Set OUT point to 1 minute after the current IN point" @onclick="() => ApplyQuickDurationAsync(60)">1m</button>
+                            <button type="button" class="nle-chip-btn" data-tooltip="Set OUT point to 2 minutes after the current IN point" @onclick="() => ApplyQuickDurationAsync(120)">2m</button>
+                        </div>
+
+                        <div class="nle-tl-zoom">
+                            <button type="button" class="nle-chip-btn" data-tooltip="Zoom the timeline tightly around your selected IN–OUT cut region for precise trimming" @onclick="ZoomToCutAsync">Fit Cut</button>
+                            <button type="button" class="nle-chip-btn" data-tooltip="Reset timeline zoom to show the entire movie from start to finish" @onclick="ResetZoomAsync">Full</button>
+                            <span style="font-size:0.72rem; color:var(--text-muted);">Zoom @_timelineZoom.ToString("0.#")x</span>
+                            <input type="range"
+                                   min="1" max="30" step="0.5"
+                                   value="@_timelineZoom"
+                                   data-tooltip="Zoom in/out on the timeline (1x full movie up to 30x surgical view; you can also hold Ctrl + Mouse Wheel)"
+                                   @oninput="OnZoomSliderInputAsync"
+                                   style="width:90px; accent-color:var(--accent);" />
+                        </div>
+                    </div>
+
+                    <!-- Multi-Track Surface -->
+                    <div class="nle-tracks-frame">
+                        <div class="nle-track-headers">
+                            <div class="nle-th nle-th-ruler">TIME</div>
+                            <div class="nle-th nle-th-v1"><span>V1</span><small>Video</small></div>
+                            <div class="nle-th nle-th-a1"><span>A1</span><small>Audio</small></div>
+                            <div class="nle-th nle-th-s1"><span>S1</span><small>Subs</small></div>
+                        </div>
+
+                        <div class="nle-timeline-surface">
+                            <!-- Time Ruler -->
+                            <div class="nle-ruler"></div>
+
+                            <!-- Track V1: Video Strip -->
+                            <div class="nle-lane nle-lane-v1">
+                                <div class="nle-v1-filmstrip">
+                                    <span>@_selectedMovie.Title</span>
+                                    <span class="nle-v1-meta">@(_selectedMovie.ResolutionLabel ?? "") · @FormatHelper.FormatVideoCodec(_selectedMovie.VideoCodec)</span>
+                                </div>
+                            </div>
+
+                            <!-- Track A1: Audio Waveform Ribbon -->
+                            <div class="nle-lane nle-lane-a1">
+                                <div class="nle-waveform-strip">
+                                    <span class="nle-lane-tag">@SelectedAudioLabel</span>
+                                </div>
+                            </div>
+
+                            <!-- Track S1: Subtitle Dialogue Cue Blocks -->
+                            <div class="nle-lane nle-lane-s1">
+                                <div class="nle-sub-lane-blocks"></div>
+                            </div>
+
+                            <!-- Dimmed Out-of-Cut Overlays -->
+                            <div class="nle-dim-left"></div>
+                            <div class="nle-dim-right"></div>
+
+                            <!-- Active Cut Selection Band (Shift+Drag or top grip slides entire cut window) -->
+                            <div class="nle-selection-band">
+                                <div class="nle-selection-grip" data-tooltip="Drag this top bar (or hold Shift and drag) to slide the entire cut window without changing its duration"></div>
+                            </div>
+
+                            <!-- Draggable In & Out Trim Handles -->
+                            <div class="nle-trim-handle nle-handle-in" data-tooltip="Drag left or right to adjust where the cut scene begins (IN point)">
+                                <span class="nle-handle-tag">IN</span>
+                            </div>
+                            <div class="nle-trim-handle nle-handle-out" data-tooltip="Drag left or right to adjust where the cut scene ends (OUT point)">
+                                <span class="nle-handle-tag">OUT</span>
+                            </div>
+
+                            <!-- Cyan Playhead Needle -->
+                            <div class="nle-playhead">
+                                <div class="nle-playhead-head"></div>
+                            </div>
+
+                            <!-- Hover Timecode Tooltip -->
+                            <div class="nle-hover-tip">00:00:00.000</div>
+                        </div>
+                    </div>
+
+                    @if (_timelineZoom > 1.05)
+                    {
+                        <div class="nle-pan-row">
+                            <span style="font-size:0.72rem; color:var(--text-muted);">Pan Timeline</span>
+                            <input type="range" min="0" max="1000" step="1" value="@_timelinePan" data-tooltip="Scroll horizontally across the zoomed-in timeline" @oninput="OnPanSliderInputAsync" style="flex:1; accent-color:var(--accent);" />
+                        </div>
+                    }
+
+                    <!-- Precision Sliders + Exact Timecode Textboxes -->
+                    <div class="nle-precision-grid">
+                        <!-- Start (In) Precision Card -->
+                        <div class="nle-prec-card nle-prec-in">
+                            <div class="nle-prec-head">
+                                <span class="nle-prec-label">START / IN POINT</span>
+                                <button type="button" class="nle-mini-link" data-tooltip="Move playhead to the exact IN timestamp" @onclick="JumpToInAsync">Seek</button>
+                            </div>
+                            <div class="nle-prec-input-row">
+                                <input class="input nle-tc-input"
+                                       type="text"
+                                       value="@_inText"
+                                       placeholder="00:00:00.000"
+                                       data-tooltip="Type an exact start timecode (HH:MM:SS.mmm, MM:SS, or seconds) and press Enter"
+                                       @onchange="OnInTextChangedAsync" />
+                                <div class="nle-nudge-group">
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut Start 1 second earlier" @onclick="() => NudgeInAsync(-1)">-1s</button>
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut Start 0.1 seconds earlier" @onclick="() => NudgeInAsync(-0.1)">-.1</button>
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut Start 0.1 seconds later" @onclick="() => NudgeInAsync(0.1)">+.1</button>
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut Start 1 second later" @onclick="() => NudgeInAsync(1)">+1s</button>
+                                </div>
+                            </div>
+                            <input type="range"
+                                   class="nle-prec-slider nle-slider-in"
+                                   min="0"
+                                   max="@Math.Max(1, MovieDuration).ToString("0.###", CultureInfo.InvariantCulture)"
+                                   step="0.1"
+                                   value="@_inSeconds.ToString("0.###", CultureInfo.InvariantCulture)"
+                                   data-tooltip="Drag to slide the Cut Start (IN) position across the movie"
+                                   @oninput="OnInSliderInputAsync" />
+                        </div>
+
+                        <!-- End (Out) Precision Card -->
+                        <div class="nle-prec-card nle-prec-out">
+                            <div class="nle-prec-head">
+                                <span class="nle-prec-label">END / OUT POINT</span>
+                                <button type="button" class="nle-mini-link" data-tooltip="Move playhead to the exact OUT timestamp" @onclick="JumpToOutAsync">Seek</button>
+                            </div>
+                            <div class="nle-prec-input-row">
+                                <input class="input nle-tc-input"
+                                       type="text"
+                                       value="@_outText"
+                                       placeholder="00:00:30.000"
+                                       data-tooltip="Type an exact end timecode (HH:MM:SS.mmm, MM:SS, or seconds) and press Enter"
+                                       @onchange="OnOutTextChangedAsync" />
+                                <div class="nle-nudge-group">
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut End 1 second earlier" @onclick="() => NudgeOutAsync(-1)">-1s</button>
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut End 0.1 seconds earlier" @onclick="() => NudgeOutAsync(-0.1)">-.1</button>
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut End 0.1 seconds later" @onclick="() => NudgeOutAsync(0.1)">+.1</button>
+                                    <button type="button" class="nle-nudge-btn" data-tooltip="Move Cut End 1 second later" @onclick="() => NudgeOutAsync(1)">+1s</button>
+                                </div>
+                            </div>
+                            <input type="range"
+                                   class="nle-prec-slider nle-slider-out"
+                                   min="0"
+                                   max="@Math.Max(1, MovieDuration).ToString("0.###", CultureInfo.InvariantCulture)"
+                                   step="0.1"
+                                   value="@_outSeconds.ToString("0.###", CultureInfo.InvariantCulture)"
+                                   data-tooltip="Drag to slide the Cut End (OUT) position across the movie"
+                                   @oninput="OnOutSliderInputAsync" />
+                        </div>
+
+                        <!-- Duration Precision Card -->
+                        <div class="nle-prec-card nle-prec-dur">
+                            <div class="nle-prec-head">
+                                <span class="nle-prec-label">CLIP DURATION</span>
+                                <span class="nle-mono" style="font-size:0.72rem; color:var(--text-muted);" data-tooltip="Number of subtitle dialogue lines that fall inside your selected IN–OUT scene">@CuesInsideCutCount cues in cut</span>
+                            </div>
+                            <div class="nle-prec-input-row">
+                                <input class="input nle-tc-input"
+                                       type="text"
+                                       value="@_durationText"
+                                       placeholder="00:00:30.000"
+                                       data-tooltip="Type an exact desired clip length (e.g. 00:00:45 or 45) to automatically adjust the OUT point from IN"
+                                       @onchange="OnDurationTextChangedAsync" />
+                                <span class="tag tag-info" style="white-space:nowrap;">@FormatClipDuration(_outSeconds - _inSeconds)</span>
+                            </div>
+                            <div class="nle-shortcut-hint">
+                                Keys: <kbd>Space</kbd> Play · <kbd>I</kbd> In · <kbd>O</kbd> Out · <kbd>P</kbd> Preview · <kbd>Shift</kbd>+Arrows 0.1s
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Dialogue Cue Navigator (All Subtitle Cues Virtualized from Beginning to End) -->
+                @if (_selectedSubtitleTrackId is > 0 && _loadedCues.Count > 0)
+                {
+                    var cueList = VisibleCueList;
+                    <div class="nle-cue-drawer">
+                        <div class="nle-cue-drawer-head">
+                            <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+                                <strong data-tooltip="Browse every line of dialogue in the selected subtitle track — click any line to jump straight to that moment"><Icon Name="captions" Size="15" /> Dialogue Cue Navigator</strong>
+                                <span class="tag tag-info">@cueList.Count shown · @CuesInsideCutCount in cut / @_loadedCues.Count total</span>
+                                <label class="checkbox-row" style="font-size:0.78rem; color:var(--text-secondary);" data-tooltip="Filter the list to show only dialogue lines within 25 seconds of your current IN–OUT cut range">
+                                    <input type="checkbox" @bind="_onlyShowCuesNearCut" />
+                                    <span>Only near cut</span>
+                                </label>
+                            </div>
+                            <input class="input"
+                                   type="search"
+                                   style="width:230px; padding:0.32rem 0.65rem; font-size:0.8rem;"
+                                   placeholder="Search all @_loadedCues.Count lines..."
+                                   data-tooltip="Search for any word or quote across the entire subtitle track to find the exact scene you want to cut"
+                                   @bind="_cueSearch"
+                                   @bind:event="oninput" />
+                        </div>
+
+                        <div class="nle-cue-list">
+                            <Virtualize Items="@cueList" Context="cue" OverscanCount="15" ItemSize="36">
+                                @{
+                                    var adjStart = Math.Max(0, cue.StartSeconds + _subtitleOffsetMs / 1000.0);
+                                    var adjEnd = Math.Max(adjStart + 0.1, cue.EndSeconds + _subtitleOffsetMs / 1000.0);
+                                    var inCut = adjEnd >= _inSeconds && adjStart <= _outSeconds;
+                                    var isAr = AssSubtitleGenerator.ContainsArabic(cue.Text);
+                                }
+                                <div class="nle-cue-row @(inCut ? "in-cut" : "")" @key="cue.Index">
+                                    <button type="button" class="nle-cue-time" data-tooltip="Jump the video player directly to this line and play" @onclick="() => SeekToSecondsAsync(adjStart, true)">
+                                        @AssSubtitleGenerator.FormatTimecode(adjStart)
+                                    </button>
+                                    <div class="nle-cue-text" dir="@(isAr ? "rtl" : "ltr")" data-tooltip="Click to seek to this dialogue line" @onclick="() => SeekToSecondsAsync(adjStart, true)">
+                                        @cue.Text
+                                    </div>
+                                    <div class="nle-cue-snap-btns">
+                                        <button type="button" class="nle-snap-btn nle-snap-in" data-tooltip="Snap Cut Start (IN) directly to the beginning of this dialogue line" @onclick="() => SetInFromCueAsync(adjStart)">[ In</button>
+                                        <button type="button" class="nle-snap-btn nle-snap-out" data-tooltip="Snap Cut End (OUT) directly to the end of this dialogue line (+0.25s tail)" @onclick="() => SetOutFromCueAsync(adjEnd)">Out ]</button>
+                                    </div>
+                                </div>
+                            </Virtualize>
+                        </div>
+                    </div>
+                }
+            </div>
+
+            <!-- RIGHT COLUMN: Professional Tabbed Inspector -->
+            <aside class="nle-inspector">
+                <div class="nle-inspector-tabs">
+                    <button type="button" class="nle-itab @(_activeTab == "tracks" ? "active" : "")" data-tooltip="Choose the audio track, burn-in subtitle track, and subtitle timing offset" @onclick='() => _activeTab = "tracks"'>
+                        <Icon Name="layers" Size="14" />
+                        <span>Tracks</span>
+                    </button>
+                    <button type="button" class="nle-itab @(_activeTab == "style" ? "active" : "")" data-tooltip="Pick or save subtitle templates and customize font, size, color, backdrop, outline, and position" @onclick='() => _activeTab = "style"'>
+                        <Icon Name="palette" Size="14" />
+                        <span>Subtitle Style</span>
+                    </button>
+                    <button type="button" class="nle-itab @(_activeTab == "export" ? "active" : "")" data-tooltip="Configure output filename, format, aspect ratio, resolution, encoder, quality, fades, and destination path" @onclick='() => _activeTab = "export"'>
+                        <Icon Name="export" Size="14" />
+                        <span>Export</span>
+                    </button>
+                    <button type="button" class="nle-itab @(_activeTab == "clips" ? "active" : "")" data-tooltip="Browse, watch, download, or delete previously exported clips from your Clips Library" @onclick='() => { _activeTab = "clips"; RefreshExportedClips(); }'>
+                        <Icon Name="film" Size="14" />
+                        <span>Clips (@_exportedClips.Count)</span>
+                    </button>
+                </div>
+
+                <div class="nle-inspector-body">
+                    <!-- TAB 1: AUDIO & SUBTITLE TRACKS -->
+                    @if (_activeTab == "tracks")
+                    {
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="volume" Size="15" />
+                                <span>Audio Track</span>
+                                <span class="tag tag-neutral">@_selectedMovie.AudioTracks.Count available</span>
+                            </div>
+
+                            @if (_selectedMovie.AudioTracks.Count == 0)
+                            {
+                                <p class="form-hint">No audio tracks detected in this file.</p>
+                            }
+                            else
+                            {
+                                <div class="nle-track-cards">
+                                    @for (var idx = 0; idx < _selectedMovie.AudioTracks.Count; idx++)
+                                    {
+                                        var trackIdx = idx;
+                                        var a = _selectedMovie.AudioTracks[idx];
+                                        var selected = _selectedAudioTrackOrder == trackIdx;
+                                        <button type="button"
+                                                class="nle-track-card @(selected ? "selected" : "")"
+                                                data-tooltip="Switch preview and exported clip audio immediately to A@(trackIdx + 1) (@a.LanguageName · @a.Codec.ToUpperInvariant())"
+                                                @onclick="() => SelectAudioTrackAsync(trackIdx)">
+                                            <div class="nle-track-card-top">
+                                                <span class="nle-track-title">
+                                                    <span class="tag @(selected ? "tag-info" : "tag-neutral")">A@(trackIdx + 1)</span>
+                                                    <strong>@a.LanguageName</strong> (@a.LanguageCode.ToUpperInvariant())
+                                                </span>
+                                                @if (a.IsDefault)
+                                                {
+                                                    <span class="tag tag-ok">Default</span>
+                                                }
+                                            </div>
+                                            <div class="nle-track-card-meta">
+                                                @a.Codec.ToUpperInvariant() · @(a.ChannelLayout ?? $"{a.Channels}ch")
+                                                @if (!string.IsNullOrWhiteSpace(a.Title))
+                                                {
+                                                    <span> · @a.Title</span>
+                                                }
+                                            </div>
+                                        </button>
+                                    }
+                                </div>
+                            }
+                        </div>
+
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="captions" Size="15" />
+                                <span>Burn-In Subtitle Track</span>
+                                <span class="tag tag-neutral">@_selectedMovie.SubtitleTracks.Count available</span>
+                            </div>
+
+                            <div class="nle-track-cards">
+                                <button type="button"
+                                        class="nle-track-card @(_selectedSubtitleTrackId is null ? "selected" : "")"
+                                        data-tooltip="Turn off subtitles so the exported cut scene has clean video with no burned-in text"
+                                        @onclick="() => SelectSubtitleTrackAsync(null)">
+                                    <div class="nle-track-card-top">
+                                        <span class="nle-track-title">
+                                            <span class="tag tag-neutral">OFF</span>
+                                            <strong>No Subtitle (Clean Cut)</strong>
+                                        </span>
+                                    </div>
+                                    <div class="nle-track-card-meta">Export scene video &amp; selected audio without burning text</div>
+                                </button>
+
+                                @foreach (var s in _selectedMovie.SubtitleTracks)
+                                {
+                                    var subId = s.Id;
+                                    var selected = _selectedSubtitleTrackId == subId;
+                                    var isTextBurnable = !IsBitmapSubtitleCodec(s.Codec);
+                                    <button type="button"
+                                            class="nle-track-card @(selected ? "selected" : "")"
+                                            disabled="@(!isTextBurnable)"
+                                            data-tooltip="@(isTextBurnable ? $"Load {s.LanguageName} cues onto the monitor & timeline and burn this track into the exported scene" : "Bitmap subtitles (PGS/VobSub) are images and cannot be restyled with custom fonts")"
+                                            @onclick="() => SelectSubtitleTrackAsync(subId)">
+                                        <div class="nle-track-card-top">
+                                            <span class="nle-track-title">
+                                                <span class="tag @(selected ? "tag-info" : (s.SourceType == SubtitleSourceType.Embedded ? "tag-ok" : "tag-ext"))">
+                                                    @s.LanguageCode.ToUpperInvariant()
+                                                </span>
+                                                <strong>@s.LanguageName</strong>
+                                            </span>
+                                            <span class="tag tag-neutral">@(s.SourceType == SubtitleSourceType.Embedded ? "Embedded" : "External .srt")</span>
+                                        </div>
+                                        <div class="nle-track-card-meta">
+                                            @s.Codec.ToUpperInvariant()
+                                            @if (!string.IsNullOrWhiteSpace(s.Title))
+                                            {
+                                                <span> · @s.Title</span>
+                                            }
+                                            @if (s.IsForced)
+                                            {
+                                                <span> · Forced</span>
+                                            }
+                                            @if (!isTextBurnable)
+                                            {
+                                                <span style="color:#fca5a5;"> · Bitmap (not text-stylable)</span>
+                                            }
+                                        </div>
+                                    </button>
+                                }
+                            </div>
+                        </div>
+
+                        @if (_selectedSubtitleTrackId is > 0)
+                        {
+                            <div class="nle-section">
+                                <div class="nle-section-title">
+                                    <Icon Name="clock" Size="15" />
+                                    <span>Subtitle Timing Offset</span>
+                                    <span class="nle-mono" style="margin-left:auto; font-size:0.78rem; color:var(--accent);">@(_subtitleOffsetMs >= 0 ? $"+{_subtitleOffsetMs}" : _subtitleOffsetMs.ToString()) ms</span>
+                                </div>
+                                <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap; margin-bottom:0.5rem;">
+                                    <button type="button" class="nle-chip-btn" data-tooltip="Make subtitles appear 500ms earlier in both preview and burned export" @onclick="() => AdjustOffsetAsync(-500)">-500ms</button>
+                                    <button type="button" class="nle-chip-btn" data-tooltip="Make subtitles appear 100ms earlier in both preview and burned export" @onclick="() => AdjustOffsetAsync(-100)">-100ms</button>
+                                    <button type="button" class="nle-chip-btn" data-tooltip="Reset subtitle timing offset back to 0ms (original timing)" @onclick="() => SetOffsetAsync(0)">Reset</button>
+                                    <button type="button" class="nle-chip-btn" data-tooltip="Delay subtitles by 100ms in both preview and burned export" @onclick="() => AdjustOffsetAsync(100)">+100ms</button>
+                                    <button type="button" class="nle-chip-btn" data-tooltip="Delay subtitles by 500ms in both preview and burned export" @onclick="() => AdjustOffsetAsync(500)">+500ms</button>
+                                </div>
+                                <input type="range" min="-5000" max="5000" step="50" style="width:100%; accent-color:var(--accent);"
+                                       data-tooltip="Shift subtitle timing earlier (negative ms) or later (positive ms) — applies live on monitor and in burned export"
+                                       value="@_subtitleOffsetMs" @oninput="OnOffsetSliderInputAsync" />
+                                <div class="form-hint" style="margin-top:0.3rem;">
+                                    Fine-tune burn-in sync if subtitles appear slightly early or late on the monitor.
+                                </div>
+                            </div>
+                        }
+                    }
+
+                    <!-- TAB 2: SUBTITLE TEMPLATES, FONTS (EN + AR) & STYLING -->
+                    @if (_activeTab == "style")
+                    {
+                        <!-- Template Gallery -->
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="sparkles" Size="15" />
+                                <span>Subtitle Templates</span>
+                                <span class="tag tag-info">@_templates.Count presets</span>
+                            </div>
+
+                            <div class="nle-template-grid">
+                                @foreach (var tpl in _templates)
+                                {
+                                    var isSelected = _selectedTemplateId == tpl.Id;
+                                    <div class="nle-tpl-card @(isSelected ? "selected" : "")"
+                                         data-tooltip="Apply '@tpl.Name': @tpl.Description"
+                                         @onclick="() => ApplyTemplateAsync(tpl)">
+                                        <div class="nle-tpl-preview" style="@BuildTemplateMiniPreviewStyle(tpl)">
+                                            <span style="@BuildTemplateMiniTextStyle(tpl)">
+                                                @(tpl.DirectionMode == SubtitleDirectionMode.Rtl || IsArabicFontName(tpl.FontFamily) ? "عربي" : "Aa")
+                                            </span>
+                                        </div>
+                                        <div class="nle-tpl-meta">
+                                            <div class="nle-tpl-name">@tpl.Name</div>
+                                            <div class="nle-tpl-sub">@tpl.FontFamily · @tpl.FontSize px @(tpl.IsBuiltIn ? "" : "· Custom")</div>
+                                        </div>
+                                        @if (!tpl.IsBuiltIn)
+                                        {
+                                            <button type="button"
+                                                    class="nle-tpl-del"
+                                                    data-tooltip="Delete custom template '@tpl.Name'"
+                                                    @onclick:stopPropagation="true"
+                                                    @onclick="() => DeleteTemplateAsync(tpl)">
+                                                <Icon Name="x" Size="12" />
+                                            </button>
+                                        }
+                                    </div>
+                                }
+                            </div>
+
+                            <!-- Save / Update Custom Template Bar -->
+                            <div class="nle-save-tpl-box">
+                                <div class="nle-save-tpl-row">
+                                    <input class="input"
+                                           style="flex:1; min-width:120px; padding:0.38rem 0.6rem; font-size:0.82rem;"
+                                           placeholder="New template name (e.g. My Arabic Reels)..."
+                                           data-tooltip="Enter a name to save your current font, colors, backdrop, and layout as a reusable custom template"
+                                           @bind="_newTemplateName" />
+                                    <button type="button"
+                                            class="btn btn-primary btn-sm"
+                                            disabled="@string.IsNullOrWhiteSpace(_newTemplateName)"
+                                            data-tooltip="Save all current subtitle style settings as a brand-new custom template in the database"
+                                            @onclick="SaveAsNewTemplateAsync">
+                                        <Icon Name="save" Size="13" />
+                                        <span>Save New</span>
+                                    </button>
+                                    @if (SelectedCustomTemplate is not null)
+                                    {
+                                        <button type="button"
+                                                class="btn btn-secondary btn-sm"
+                                                data-tooltip="Overwrite '@SelectedCustomTemplate.Name' with your current subtitle style settings"
+                                                @onclick="UpdateSelectedCustomTemplateAsync">
+                                            <Icon Name="check" Size="13" />
+                                            <span>Update</span>
+                                        </button>
+                                    }
+                                </div>
+                                @if (!string.IsNullOrWhiteSpace(_templateFeedback))
+                                {
+                                    <div class="form-hint" style="color:@(_templateFeedbackError ? "#fca5a5" : "#6ee7b7"); margin-top:0.35rem;">
+                                        @_templateFeedback
+                                    </div>
+                                }
+                            </div>
+                        </div>
+
+                        <!-- Font Selection (English + Arabic + Custom Upload) -->
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="type" Size="15" />
+                                <span>Font Family (English &amp; Arabic)</span>
+                                <label class="nle-upload-font-btn" data-tooltip="Upload a custom .ttf or .otf font file (English or Arabic) — usable immediately in live preview and FFmpeg burn-in">
+                                    <Icon Name="upload" Size="12" />
+                                    <span>Upload Font</span>
+                                    <InputFile OnChange="OnCustomFontUploadedAsync" accept=".ttf,.otf" style="display:none;" />
+                                </label>
+                            </div>
+
+                            <div class="nle-font-filter-row">
+                                <button type="button" class="nle-chip-btn @(_fontCategoryFilter == "All" ? "active" : "")" data-tooltip="Show all available English, Arabic, and uploaded fonts" @onclick='() => _fontCategoryFilter = "All"'>All (@_fonts.Count)</button>
+                                <button type="button" class="nle-chip-btn @(_fontCategoryFilter == "English" ? "active" : "")" data-tooltip="Filter font dropdown to Latin / English typefaces" @onclick='() => _fontCategoryFilter = "English"'>English</button>
+                                <button type="button" class="nle-chip-btn @(_fontCategoryFilter == "Arabic" ? "active" : "")" data-tooltip="Filter font dropdown to Arabic typefaces (Cairo, Amiri, Tajawal, Almarai, Noto Sans Arabic, etc.)" @onclick='() => _fontCategoryFilter = "Arabic"'>العربية (Arabic)</button>
+                                @if (_fonts.Any(f => f.IsCustomUploaded))
+                                {
+                                    <button type="button" class="nle-chip-btn @(_fontCategoryFilter == "Custom Uploaded" ? "active" : "")" data-tooltip="Show only your custom uploaded .ttf/.otf font files" @onclick='() => _fontCategoryFilter = "Custom Uploaded"'>Custom</button>
+                                }
+                            </div>
+
+                            <select class="select"
+                                    style="width:100%; margin-bottom:0.55rem;"
+                                    value="@_style.FontFamily"
+                                    data-tooltip="Select the typeface used for both the live preview and the final burned-in subtitles"
+                                    @onchange="OnFontChangedAsync">
+                                @foreach (var f in FilteredFonts)
+                                {
+                                    <option value="@f.Name">@f.DisplayLabel</option>
+                                }
+                            </select>
+
+                            <!-- Live Font Specimen Swatch -->
+                            @{
+                                var curFont = GetCurrentFontOption();
+                            }
+                            <div class="nle-font-specimen"
+                                 dir="@(curFont.IsArabic ? "rtl" : "ltr")"
+                                 data-tooltip="Live specimen of the currently selected font with your Bold/Italic settings"
+                                 style="font-family:@curFont.CssFamily; font-weight:@(_style.Bold ? "700" : "400"); font-style:@(_style.Italic ? "italic" : "normal");">
+                                @curFont.SampleText
+                            </div>
+
+                            <!-- Font Size Slider + Exact Box + Weight Toggles -->
+                            <div class="nle-control-row" style="margin-top:0.75rem;">
+                                <label>Font Size (px)</label>
+                                <div style="display:flex; align-items:center; gap:0.5rem;">
+                                    <input type="range" min="16" max="96" step="1" style="flex:1; accent-color:var(--accent);"
+                                           data-tooltip="Scale subtitle text size (measured relative to 1080p height; scales proportionally for 4K, 720p, and 9:16)"
+                                           value="@_style.FontSize" @oninput="OnFontSizeInputAsync" />
+                                    <input class="input nle-num-input" type="number" min="14" max="120"
+                                           data-tooltip="Enter an exact subtitle font size in pixels (14–120)"
+                                           value="@_style.FontSize" @oninput="OnFontSizeInputAsync" />
+                                </div>
+                            </div>
+
+                            <div class="nle-toggle-bar">
+                                <button type="button" class="nle-style-toggle @(_style.Bold ? "active" : "")" data-tooltip="Toggle bold text weight for stronger legibility over bright scenes" @onclick="ToggleBoldAsync"><strong>B</strong> Bold</button>
+                                <button type="button" class="nle-style-toggle @(_style.Italic ? "active" : "")" data-tooltip="Toggle italic slant (great for narration, thoughts, or voice-overs)" @onclick="ToggleItalicAsync"><em>I</em> Italic</button>
+                                <button type="button" class="nle-style-toggle @(_style.Uppercase ? "active" : "")" data-tooltip="Convert Latin/English subtitles to ALL CAPS (ignored for Arabic script)" @onclick="ToggleUppercaseAsync">AA Caps</button>
+                                <select class="select nle-dir-select"
+                                        value="@_style.DirectionMode"
+                                        data-tooltip="Control text reading direction: Auto detects Arabic RTL automatically, or force LTR / RTL explicitly"
+                                        @onchange="OnDirectionChangedAsync">
+                                    <option value="@SubtitleDirectionMode.Auto">Dir: Auto</option>
+                                    <option value="@SubtitleDirectionMode.Ltr">Dir: LTR</option>
+                                    <option value="@SubtitleDirectionMode.Rtl">Dir: RTL (عربي)</option>
+                                </select>
+                            </div>
+
+                            <!-- Text Color + Swatches -->
+                            <div class="nle-control-row" style="margin-top:0.7rem;">
+                                <label>Text Color</label>
+                                <div class="nle-color-row">
+                                    <input type="color" class="nle-color-picker" value="@_style.TextColorHex" data-tooltip="Pick the main subtitle text color" @oninput="OnTextColorInputAsync" />
+                                    <input class="input nle-hex-input" type="text" value="@_style.TextColorHex" data-tooltip="Type an exact #RRGGBB hex color code for the subtitle text" @oninput="OnTextColorHexInputAsync" />
+                                    <div class="nle-swatches">
+                                        @foreach (var hex in TextColorSwatches)
+                                        {
+                                            <button type="button" class="nle-swatch" style="background:@hex;" data-tooltip="Set text color to @hex" @onclick="() => SetTextColorAsync(hex)"></button>
+                                        }
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Background Style, Outline & Shadow -->
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="layers" Size="15" />
+                                <span>Background &amp; Stroke Style</span>
+                            </div>
+
+                            <div class="nle-bg-grid">
+                                @foreach (var opt in BackgroundStyleOptions)
+                                {
+                                    var isAct = _style.BackgroundStyle == opt.Style;
+                                    <button type="button"
+                                            class="nle-bg-btn @(isAct ? "active" : "")"
+                                            data-tooltip="@GetBackgroundStyleTooltip(opt.Style)"
+                                            @onclick="() => SetBackgroundStyleAsync(opt.Style)">
+                                        <span class="nle-bg-name">@opt.Label</span>
+                                        <span class="nle-bg-desc">@opt.Hint</span>
+                                    </button>
+                                }
+                            </div>
+
+                            @if (_style.BackgroundStyle is SubtitleBackgroundStyle.TranslucentBox or SubtitleBackgroundStyle.OpaqueBox or SubtitleBackgroundStyle.RoundedPill or SubtitleBackgroundStyle.CinemaBar or SubtitleBackgroundStyle.SoftShadow)
+                            {
+                                <div class="nle-control-row" style="margin-top:0.7rem;">
+                                    <label>Background Color</label>
+                                    <div class="nle-color-row">
+                                        <input type="color" class="nle-color-picker" value="@_style.BackgroundColorHex" data-tooltip="Pick the backdrop box / pill / cinema bar color behind the text" @oninput="OnBgColorInputAsync" />
+                                        <input class="input nle-hex-input" type="text" value="@_style.BackgroundColorHex" data-tooltip="Type an exact #RRGGBB hex code for the subtitle backdrop" @oninput="OnBgColorHexInputAsync" />
+                                        <div class="nle-swatches">
+                                            @foreach (var hex in BgColorSwatches)
+                                            {
+                                                <button type="button" class="nle-swatch" style="background:@hex;" data-tooltip="Set backdrop color to @hex" @onclick="() => SetBgColorAsync(hex)"></button>
+                                            }
+                                        </div>
+                                    </div>
+                                </div>
+
+                                @if (_style.BackgroundStyle != SubtitleBackgroundStyle.OpaqueBox)
+                                {
+                                    <div class="nle-control-row">
+                                        <label>Background Opacity (<strong>@_style.BackgroundOpacity%</strong>)</label>
+                                        <input type="range" min="10" max="100" step="2" style="width:100%; accent-color:var(--accent);"
+                                               data-tooltip="Adjust backdrop transparency from subtle translucent glass (10%) to fully solid (100%)"
+                                               value="@_style.BackgroundOpacity" @oninput="OnBgOpacityInputAsync" />
+                                    </div>
+                                }
+                            }
+
+                            @if (_style.BackgroundStyle is SubtitleBackgroundStyle.None or SubtitleBackgroundStyle.SoftShadow or SubtitleBackgroundStyle.CinemaBar)
+                            {
+                                <div class="nle-control-row" style="margin-top:0.65rem;">
+                                    <label>Outline Width (<strong>@_style.OutlineWidth.ToString("0.0") px</strong>) &amp; Color</label>
+                                    <div style="display:flex; align-items:center; gap:0.5rem;">
+                                        <input type="color" class="nle-color-picker" value="@_style.OutlineColorHex" data-tooltip="Pick the border / stroke color drawn around each letter" @oninput="OnOutlineColorInputAsync" />
+                                        <input type="range" min="0" max="8" step="0.2" style="flex:1; accent-color:var(--accent);"
+                                               data-tooltip="Adjust letter outline thickness (0px = no outline, 2–3px = classic cinema, 4px+ = bold social)"
+                                               value="@_style.OutlineWidth.ToString("0.0", CultureInfo.InvariantCulture)" @oninput="OnOutlineWidthInputAsync" />
+                                    </div>
+                                </div>
+                            }
+
+                            <div class="nle-control-row">
+                                <label>Drop Shadow Depth (<strong>@_style.ShadowDepth.ToString("0.0") px</strong>)</label>
+                                <input type="range" min="0" max="8" step="0.5" style="width:100%; accent-color:var(--accent);"
+                                       data-tooltip="Adjust drop-shadow offset behind the text to lift subtitles off complex backgrounds"
+                                       value="@_style.ShadowDepth.ToString("0.0", CultureInfo.InvariantCulture)" @oninput="OnShadowDepthInputAsync" />
+                            </div>
+                        </div>
+
+                        <!-- Position & Spacing -->
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="grid" Size="15" />
+                                <span>Position &amp; Margins</span>
+                            </div>
+
+                            <div class="nle-align-grid">
+                                <button type="button" class="nle-chip-btn @(_style.Alignment == SubtitleAlignment.TopCenter ? "active" : "")" data-tooltip="Anchor subtitles at the top center of the video frame" @onclick="() => SetAlignmentAsync(SubtitleAlignment.TopCenter)">Top Center</button>
+                                <button type="button" class="nle-chip-btn @(_style.Alignment == SubtitleAlignment.MiddleCenter ? "active" : "")" data-tooltip="Center subtitles directly in the middle of the screen (popular for Reels & Shorts)" @onclick="() => SetAlignmentAsync(SubtitleAlignment.MiddleCenter)">Middle</button>
+                                <button type="button" class="nle-chip-btn @(_style.Alignment == SubtitleAlignment.BottomLeft ? "active" : "")" data-tooltip="Anchor subtitles to the bottom-left corner of the frame" @onclick="() => SetAlignmentAsync(SubtitleAlignment.BottomLeft)">Bottom Left</button>
+                                <button type="button" class="nle-chip-btn @(_style.Alignment == SubtitleAlignment.BottomCenter ? "active" : "")" data-tooltip="Standard cinema placement centered near the bottom edge" @onclick="() => SetAlignmentAsync(SubtitleAlignment.BottomCenter)">Bottom Center</button>
+                                <button type="button" class="nle-chip-btn @(_style.Alignment == SubtitleAlignment.BottomRight ? "active" : "")" data-tooltip="Anchor subtitles to the bottom-right corner of the frame" @onclick="() => SetAlignmentAsync(SubtitleAlignment.BottomRight)">Bottom Right</button>
+                            </div>
+
+                            <div class="nle-control-row" style="margin-top:0.65rem;">
+                                <label>Vertical Margin (<strong>@_style.MarginV px</strong>)</label>
+                                <input type="range" min="10" max="280" step="2" style="width:100%; accent-color:var(--accent);"
+                                       data-tooltip="Distance from the bottom (or top) edge of the video — increase to raise subtitles above letterbox bars or mobile app UI"
+                                       value="@_style.MarginV" @oninput="OnMarginVInputAsync" />
+                            </div>
+
+                            <div class="nle-control-row">
+                                <label>Horizontal Margin (<strong>@_style.MarginH px</strong>)</label>
+                                <input type="range" min="12" max="240" step="2" style="width:100%; accent-color:var(--accent);"
+                                       data-tooltip="Left and right safe padding before long subtitle lines wrap to a second line"
+                                       value="@_style.MarginH" @oninput="OnMarginHInputAsync" />
+                            </div>
+
+                            <div class="nle-control-row">
+                                <label>Letter Spacing (<strong>@_style.LetterSpacing.ToString("0.0") px</strong>)</label>
+                                <input type="range" min="-1" max="6" step="0.2" style="width:100%; accent-color:var(--accent);"
+                                       data-tooltip="Adjust spacing between characters (keep at 0px for connected Arabic script)"
+                                       value="@_style.LetterSpacing.ToString("0.0", CultureInfo.InvariantCulture)" @oninput="OnLetterSpacingInputAsync" />
+                            </div>
+                        </div>
+                    }
+
+                    <!-- TAB 3: EXPORT & OUTPUT SETTINGS -->
+                    @if (_activeTab == "export")
+                    {
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="export" Size="15" />
+                                <span>Clip Output &amp; Framing</span>
+                            </div>
+
+                            <div class="form-field">
+                                <label>Clip File Name</label>
+                                <input class="input" type="text" @bind="_outputFileName" @bind:event="oninput" placeholder="Scene_Clip" data-tooltip="Base filename for the exported clip (file extension .mp4 or .mkv is added automatically)" />
+                            </div>
+
+                            <div class="nle-two-col">
+                                <div class="form-field">
+                                    <label>Format</label>
+                                    <select class="select" @bind="_outputFormat" data-tooltip="MP4 plays everywhere (phones, WhatsApp, Discord, social media, web); MKV is ideal for desktop media players">
+                                        <option value="@SceneOutputFormat.Mp4">MP4 (Universal Share)</option>
+                                        <option value="@SceneOutputFormat.Mkv">MKV (Matroska)</option>
+                                    </select>
+                                </div>
+                                <div class="form-field">
+                                    <label>Resolution Cap</label>
+                                    <select class="select" @bind="_targetResolution" data-tooltip="Maximum output resolution — downscales larger sources to save size/time and never upscales smaller videos">
+                                        <option value="@TranscodeResolution.Original">Original (@(_selectedMovie.ResolutionLabel ?? "Source"))</option>
+                                        <option value="@TranscodeResolution.P1080">1080p Full HD</option>
+                                        <option value="@TranscodeResolution.P720">720p HD</option>
+                                        <option value="@TranscodeResolution.P480">480p Compact</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="form-field">
+                                <label>Aspect Ratio / Social Framing (live guide on monitor)</label>
+                                <select class="select"
+                                        value="@_aspectRatio"
+                                        data-tooltip="Reframe the clip for widescreen, vertical 9:16 Reels/TikTok (blurred background fill or center crop), 1:1 Square, or 21:9 Cinema"
+                                        @onchange="OnAspectRatioChangedAsync">
+                                    <option value="@SceneAspectRatio.Original">Original Movie Aspect Ratio</option>
+                                    <option value="@SceneAspectRatio.Vertical9x16Blur">9:16 Vertical — Blurred Cinema Background (Reels/TikTok)</option>
+                                    <option value="@SceneAspectRatio.Vertical9x16Crop">9:16 Vertical — Center Crop (Reels/Shorts)</option>
+                                    <option value="@SceneAspectRatio.Square1x1">1:1 Square — Center Crop (Instagram)</option>
+                                    <option value="@SceneAspectRatio.Cinema21x9">21:9 Ultra-Wide Cinema Crop</option>
+                                </select>
+                            </div>
+
+                            <div class="nle-two-col">
+                                <div class="form-field">
+                                    <label>Video Encoder</label>
+                                    <select class="select" @bind="_videoCodec" data-tooltip="Choose GPU (NVENC) for ultra-fast hardware encoding or CPU (libx264/libx265) for maximum compatibility & compression">
+                                        @foreach (var c in _codecs.Where(x => x.Codec != TranscodeVideoCodec.Av1Cpu))
+                                        {
+                                            <option value="@c.Codec" disabled="@(!c.Available)">
+                                                @c.DisplayName @(!c.Available ? "(Unavailable)" : "")
+                                            </option>
+                                        }
+                                    </select>
+                                </div>
+                                <div class="form-field">
+                                    <label>Speed Preset</label>
+                                    <select class="select" @bind="_preset" data-tooltip="Controls encoding speed vs compression efficiency — Slow produces smaller/cleaner files but takes longer">
+                                        <option value="fast">Fast</option>
+                                        <option value="medium">Balanced</option>
+                                        <option value="slow">Slow (Best Quality)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="nle-control-row">
+                                <label>Visual Quality (CRF/CQ: <strong>@_qualityValue</strong> — lower = sharper)</label>
+                                <div style="display:flex; align-items:center; gap:0.4rem;">
+                                    <input type="range" min="16" max="30" step="1" style="flex:1; accent-color:var(--accent);"
+                                           data-tooltip="Constant quality factor (CRF/CQ): lower values keep sharper detail in larger files; higher values produce smaller clips"
+                                           @bind="_qualityValue" @bind:event="oninput" />
+                                    <button type="button" class="nle-chip-btn @(_qualityValue == 18 ? "active" : "")" data-tooltip="Near-lossless high visual quality (CRF/CQ 18)" @onclick="() => _qualityValue = 18">Master</button>
+                                    <button type="button" class="nle-chip-btn @(_qualityValue == 21 ? "active" : "")" data-tooltip="Great balance between sharp image and moderate file size (CRF/CQ 21)" @onclick="() => _qualityValue = 21">Balanced</button>
+                                    <button type="button" class="nle-chip-btn @(_qualityValue == 25 ? "active" : "")" data-tooltip="Smaller file size ideal for fast chat or social sharing (CRF/CQ 25)" @onclick="() => _qualityValue = 25">Compact</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="wand" Size="15" />
+                                <span>Finishing &amp; Destination</span>
+                            </div>
+
+                            <div class="nle-two-col">
+                                <div class="form-field">
+                                    <label>Fade In / Fade Out (live preview)</label>
+                                    <select class="select"
+                                            value="@_fadeDurationStr"
+                                            data-tooltip="Add smooth video & audio fade-in at the start and fade-out at the end of the cut (previewed live during playback)"
+                                            @onchange="OnFadeChangedAsync">
+                                        <option value="0">None (Hard Cut)</option>
+                                        <option value="0.3">Quick 0.3s Fade</option>
+                                        <option value="0.5">Smooth 0.5s Fade</option>
+                                        <option value="1.0">Cinema 1.0s Fade</option>
+                                    </select>
+                                </div>
+                                <div class="form-field">
+                                    <label>Save Location</label>
+                                    <select class="select" @bind="_saveLocation" data-tooltip="Choose where to save the cut scene — uses your configured Output Directory in Settings, or saves directly alongside the source movie">
+                                        @if (!string.IsNullOrWhiteSpace(_appSettings.SceneCutterOutputDirectory))
+                                        {
+                                            <option value="@SceneSaveLocation.ConfiguredOutputDirectory">Default Output Folder (from Settings)</option>
+                                        }
+                                        <option value="@SceneSaveLocation.MovieFolder">Alongside Source Movie</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="form-field" style="margin-bottom:0.8rem;">
+                                <label><Icon Name="folder" Size="13" /> Output Full Path</label>
+                                <div class="mono-path" data-tooltip="Exact file path where the rendered clip will be saved on the server">@ComputedOutputFullPath</div>
+                                <div class="form-hint">If a file with the same name already exists, a suffix (<code>_2</code>, <code>_3</code>, …) is added automatically.</div>
+                            </div>
+
+                            <label class="checkbox-row" style="margin-bottom:0.85rem;" data-tooltip="Applies EBU R128 loudness normalization so quiet movie dialogue sounds clear and balanced on phones & social media">
+                                <input type="checkbox" @bind="_normalizeAudio" />
+                                <span>Normalize audio loudness (EBU R128 broadcast level)</span>
+                            </label>
+
+                            <div class="nle-export-summary">
+                                <div><span>Scene Range:</span> <strong>@AssSubtitleGenerator.FormatTimecode(_inSeconds) &rarr; @AssSubtitleGenerator.FormatTimecode(_outSeconds) (@FormatClipDuration(_outSeconds - _inSeconds))</strong></div>
+                                <div><span>Audio:</span> <strong>@SelectedAudioLabel</strong></div>
+                                <div><span>Subtitle Burn-In:</span> <strong>@(_selectedSubtitleTrackId is > 0 ? $"{SelectedSubtitleLabel} ({_style.FontFamily} {_style.FontSize}px · {_style.BackgroundStyle})" : "Disabled (Clean Video)")</strong></div>
+                            </div>
+
+                            <button type="button"
+                                    class="btn btn-success"
+                                    style="width:100%; margin-top:0.8rem; padding:0.65rem;"
+                                    disabled="@(_rendering || _outSeconds - _inSeconds < 0.2)"
+                                    data-tooltip="Queue FFmpeg to trim this scene, mix the selected audio track, and permanently burn the styled subtitles onto the video"
+                                    @onclick="QueueRenderClipAsync">
+                                <Icon Name="scissors" Size="16" />
+                                <span>@(_rendering ? "Rendering Clip..." : "Render & Burn Cut Scene")</span>
+                            </button>
+                        </div>
+                    }
+
+                    <!-- TAB 4: EXPORTED CLIPS SHELF -->
+                    @if (_activeTab == "clips")
+                    {
+                        <div class="nle-section">
+                            <div class="nle-section-title">
+                                <Icon Name="film" Size="15" />
+                                <span>Exported Clips</span>
+                                <button type="button" class="nle-chip-btn" style="margin-left:auto;" data-tooltip="Reload the list of rendered clips from your configured Default Output Directory" @onclick="RefreshExportedClips">Refresh</button>
+                            </div>
+
+                            @if (string.IsNullOrWhiteSpace(_appSettings.SceneCutterOutputDirectory))
+                            {
+                                <div class="nle-empty-clips">
+                                    <Icon Name="folder" Size="28" />
+                                    <p>No default output directory is configured — exported clips are saved directly alongside each source movie. Set a <strong>Default Output Directory</strong> in <a href="/settings" style="text-decoration:underline;">Settings</a> to browse exported clips here.</p>
+                                </div>
+                            }
+                            else if (_exportedClips.Count == 0)
+                            {
+                                <div class="nle-empty-clips">
+                                    <Icon Name="scissors" Size="28" />
+                                    <p>No exported clips found in <code>@_appSettings.SceneCutterOutputDirectory</code> yet. Pick an In/Out range and click <strong>Export Burned Clip</strong>.</p>
+                                </div>
+                            }
+                            else
+                            {
+                                <div class="nle-clips-list">
+                                    @foreach (var clip in _exportedClips)
+                                    {
+                                        <div class="nle-clip-card">
+                                            <div class="nle-clip-info">
+                                                <div class="nle-clip-name" data-tooltip="@clip.FullPath">@clip.FileName</div>
+                                                <div class="nle-clip-meta">
+                                                    <span class="tag tag-info">@clip.Container</span>
+                                                    <span>@FormatHelper.FormatFileSize(clip.FileSizeBytes)</span>
+                                                    <span>· @clip.CreatedAtUtc.ToLocalTime().ToString("g")</span>
+                                                </div>
+                                            </div>
+                                            <div class="nle-clip-actions">
+                                                <button type="button" class="btn btn-secondary btn-sm" data-tooltip="Watch this exported clip with burned-in subtitles in a modal player" @onclick="() => OpenClipPreviewModal(clip.FileName)">
+                                                    <Icon Name="play" Size="13" />
+                                                </button>
+                                                <a class="btn btn-primary btn-sm" data-tooltip="Download this clip file to your device" href="/api/clips/@Uri.EscapeDataString(clip.FileName)?download=true">
+                                                    <Icon Name="download" Size="13" />
+                                                </a>
+                                                <button type="button" class="btn btn-danger btn-sm" data-tooltip="Permanently delete this clip from disk" @onclick="() => DeleteClip(clip.FileName)">
+                                                    <Icon Name="trash" Size="13" />
+                                                </button>
+                                            </div>
+                                        </div>
+                                    }
+                                </div>
+                            }
+                        </div>
+                    }
+                </div>
+            </aside>
+        </div>
+    }
+</div>
+
+<!-- Exported Clip Preview Modal -->
+@if (!string.IsNullOrWhiteSpace(_previewModalClipFileName))
+{
+    <div class="modal-backdrop" @onclick="CloseClipPreviewModal">
+        <div class="modal-card" style="max-width:920px;" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <h3><Icon Name="play-circle" Size="18" /> @_previewModalClipFileName</h3>
+                <div style="display:flex; gap:0.5rem;">
+                    <a class="btn btn-success btn-sm" href="/api/clips/@Uri.EscapeDataString(_previewModalClipFileName)?download=true">
+                        <Icon Name="download" Size="14" />
+                        <span>Download</span>
+                    </a>
+                    <button type="button" class="btn btn-secondary btn-sm" @onclick="CloseClipPreviewModal">
+                        <Icon Name="x" Size="14" />
+                        <span>Close</span>
+                    </button>
+                </div>
+            </div>
+            <div class="modal-body" style="padding:0.75rem; background:#000;">
+                <video controls autoplay style="width:100%; max-height:70vh; display:block; background:#000;"
+                       src="/api/clips/@Uri.EscapeDataString(_previewModalClipFileName)"></video>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [SupplyParameterFromQuery(Name = "movieId")]
+    public int? QueryMovieId { get; set; }
+
+    private static readonly string[] TextColorSwatches = ["#FFFFFF", "#FACC15", "#FFFBEB", "#38BDF8", "#4ADE80", "#F472B6"];
+    private static readonly string[] BgColorSwatches = ["#000000", "#090D16", "#1E293B", "#312E81", "#7C2D12", "#14532D"];
+
+    private static readonly (SubtitleBackgroundStyle Style, string Label, string Hint)[] BackgroundStyleOptions =
+    [
+        (SubtitleBackgroundStyle.None, "Outline Only", "Crisp cinema stroke"),
+        (SubtitleBackgroundStyle.SoftShadow, "Soft Shadow", "Clean elevated text"),
+        (SubtitleBackgroundStyle.TranslucentBox, "Glass Box", "Frosted dark box"),
+        (SubtitleBackgroundStyle.OpaqueBox, "Solid Box", "100% high-contrast"),
+        (SubtitleBackgroundStyle.RoundedPill, "Rounded Pill", "Modern pill badge"),
+        (SubtitleBackgroundStyle.CinemaBar, "Cinema Bar", "Full-width band")
+    ];
+
+    private DotNetObjectReference<SceneCutter>? _dotNetRef;
+    private AppSettings _appSettings = new();
+    private bool _loading = true;
+    private bool _switchingMovie;
+    private bool _loadingSubtitleTrack;
+    private bool _jsNeedsInit;
+    private bool _jsNeedsStyleSync;
+    private bool _disposed;
+
+    private List<Movie> _allMovies = [];
+    private Movie? _selectedMovie;
+    private int _selectedMovieId;
+    private string _movieFilter = string.Empty;
+
+    private List<SubtitleStyleTemplate> _templates = [];
+    private int _selectedTemplateId;
+    private SubtitleStyleTemplate _style = new();
+    private string _newTemplateName = string.Empty;
+    private string? _templateFeedback;
+    private bool _templateFeedbackError;
+
+    private List<FontOption> _fonts = [];
+    private string _fontCategoryFilter = "All";
+
+    private List<TranscodeCodecAvailability> _codecs = [];
+    private List<ExportedClipInfo> _exportedClips = [];
+    private List<SubtitleCueItem> _loadedCues = [];
+
+    // Selection & playback state
+    private int _selectedAudioTrackOrder;
+    private int? _selectedSubtitleTrackId;
+    private int _subtitleOffsetMs;
+    private double _inSeconds;
+    private double _outSeconds = 30;
+    private double _playheadSeconds;
+    private string _inText = "00:00:00.000";
+    private string _outText = "00:00:30.000";
+    private string _durationText = "00:00:30.000";
+    private bool _loopRegion = true;
+    private bool _showSafeGuides;
+    private string _playbackRateStr = "1";
+    private string _samplePreviewMode = "auto";
+    private bool _showSampleOnSilence = true;
+    private double _timelineZoom = 1;
+    private int _timelinePan;
+
+    // Dialogue cue drawer state (show all cues from beginning to end by default)
+    private bool _onlyShowCuesNearCut;
+    private string _cueSearch = string.Empty;
+
+    // Inspector & export settings
+    private string _activeTab = "style";
+    private string _outputFileName = string.Empty;
+    private SceneOutputFormat _outputFormat = SceneOutputFormat.Mp4;
+    private SceneAspectRatio _aspectRatio = SceneAspectRatio.Original;
+    private TranscodeResolution _targetResolution = TranscodeResolution.Original;
+    private TranscodeVideoCodec _videoCodec = TranscodeVideoCodec.H264Cpu;
+    private int _qualityValue = 20;
+    private string _preset = "medium";
+    private double _fadeDurationSeconds;
+    private string _fadeDurationStr = "0";
+    private bool _normalizeAudio;
+    private SceneSaveLocation _saveLocation = SceneSaveLocation.MovieFolder;
+
+    // Render status
+    private bool _rendering;
+    private Guid? _activeRenderJobId;
+    private JobProgressUpdate? _activeRenderJob;
+    private string? _statusMessage;
+    private bool _statusError;
+    private string? _lastCompletedClipFileName;
+    private string? _previewModalClipFileName;
+
+    private double MovieDuration => _selectedMovie?.DurationSeconds is > 0 ? _selectedMovie.DurationSeconds.Value : 300;
+
+    private SubtitleStyleTemplate? SelectedCustomTemplate =>
+        _templates.FirstOrDefault(t => t.Id == _selectedTemplateId && !t.IsBuiltIn);
+
+    private IEnumerable<Movie> FilteredMovies =>
+        string.IsNullOrWhiteSpace(_movieFilter)
+            ? _allMovies
+            : _allMovies.Where(m =>
+                m.Title.Contains(_movieFilter.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                (m.Year?.ToString().Contains(_movieFilter.Trim(), StringComparison.OrdinalIgnoreCase) ?? false));
+
+    private IEnumerable<FontOption> FilteredFonts =>
+        _fontCategoryFilter == "All"
+            ? _fonts
+            : _fonts.Where(f => string.Equals(f.Category, _fontCategoryFilter, StringComparison.OrdinalIgnoreCase));
+
+    private string ComputedOutputFullPath =>
+        _selectedMovie is null
+            ? string.Empty
+            : SceneCutterService.GetTargetOutputPath(
+                _saveLocation,
+                _selectedMovie.FilePath,
+                _outputFileName,
+                _selectedMovie.Title,
+                _inSeconds,
+                _outSeconds,
+                _outputFormat,
+                _appSettings.SceneCutterOutputDirectory);
+
+    private string LiveOutputHudLabel
+    {
+        get
+        {
+            if (_selectedMovie is null) return string.Empty;
+            var (ow, oh) = SceneCutterService.GetOutputDimensions(
+                _selectedMovie.Width ?? 1920,
+                _selectedMovie.Height ?? 1080,
+                _targetResolution,
+                _aspectRatio);
+            var arTag = _aspectRatio switch
+            {
+                SceneAspectRatio.Vertical9x16Blur => " · 9:16 Blur",
+                SceneAspectRatio.Vertical9x16Crop => " · 9:16 Crop",
+                SceneAspectRatio.Square1x1 => " · 1:1",
+                SceneAspectRatio.Cinema21x9 => " · 21:9",
+                _ => ""
+            };
+            var fadeTag = _fadeDurationSeconds > 0.05 ? $" · Fade {_fadeDurationSeconds:0.#}s" : "";
+            return $"{ow}×{oh}{arTag} · {_outputFormat.ToString().ToUpperInvariant()}{fadeTag}";
+        }
+    }
+
+    private string SelectedAudioLabel
+    {
+        get
+        {
+            if (_selectedMovie is null || _selectedMovie.AudioTracks.Count == 0) return "No Audio";
+            var idx = Math.Clamp(_selectedAudioTrackOrder, 0, _selectedMovie.AudioTracks.Count - 1);
+            var a = _selectedMovie.AudioTracks[idx];
+            return $"A{idx + 1} · {a.LanguageName} ({a.Codec.ToUpperInvariant()})";
+        }
+    }
+
+    private string SelectedSubtitleLabel
+    {
+        get
+        {
+            if (_selectedMovie is null || _selectedSubtitleTrackId is null) return "No Subtitle";
+            var s = _selectedMovie.SubtitleTracks.FirstOrDefault(t => t.Id == _selectedSubtitleTrackId.Value);
+            return s is null ? "No Subtitle" : $"{s.LanguageName} ({s.LanguageCode.ToUpperInvariant()})";
+        }
+    }
+
+    private int CuesInsideCutCount
+    {
+        get
+        {
+            if (_loadedCues.Count == 0 || _selectedSubtitleTrackId is null) return 0;
+            var offsetSec = _subtitleOffsetMs / 1000.0;
+            return _loadedCues.Count(c => (c.EndSeconds + offsetSec) >= _inSeconds && (c.StartSeconds + offsetSec) <= _outSeconds);
+        }
+    }
+
+    private List<SubtitleCueItem> VisibleCueList
+    {
+        get
+        {
+            if (_loadedCues.Count == 0)
+                return [];
+
+            IEnumerable<SubtitleCueItem> q = _loadedCues;
+            var offsetSec = _subtitleOffsetMs / 1000.0;
+            if (!string.IsNullOrWhiteSpace(_cueSearch))
+            {
+                var term = _cueSearch.Trim();
+                q = q.Where(c => c.Text.Contains(term, StringComparison.OrdinalIgnoreCase));
+            }
+            else if (_onlyShowCuesNearCut)
+            {
+                var pad = 25.0;
+                q = q.Where(c => (c.EndSeconds + offsetSec) >= _inSeconds - pad && (c.StartSeconds + offsetSec) <= _outSeconds + pad);
+            }
+            else
+            {
+                return _loadedCues;
+            }
+            return q.ToList();
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        ProgressNotifier.OnProgress += HandleJobProgress;
+
+        _appSettings = await SettingsService.GetAppSettingsAsync();
+        var (movies, _, _) = await MovieQueries.GetDashboardDataAsync(null, MovieFilterType.All, MovieSortOption.TitleAsc);
+        _allMovies = movies;
+        _templates = await TemplateService.GetTemplatesAsync();
+        _fonts = SceneCutterService.GetAvailableFonts().ToList();
+        _codecs = (await Transcoder.ProbeAvailableCodecsAsync(false)).ToList();
+        RefreshExportedClips();
+
+        ResetStudioStateToDefaults();
+
+        if (QueryMovieId is > 0 && _allMovies.Any(m => m.Id == QueryMovieId.Value))
+        {
+            await LoadMovieAsync(QueryMovieId.Value);
+        }
+
+        _loading = false;
+    }
+
+    private void ResetStudioStateToDefaults()
+    {
+        // Pick best available H.264 encoder (prefer GPU NVENC if ready, else libx264)
+        var bestCodec = _codecs.FirstOrDefault(c => c.Codec == TranscodeVideoCodec.H264Nvenc && c.Available)
+                        ?? _codecs.FirstOrDefault(c => c.Codec == TranscodeVideoCodec.H264Cpu && c.Available)
+                        ?? _codecs.FirstOrDefault(c => c.Available);
+        _videoCodec = bestCodec?.Codec ?? TranscodeVideoCodec.H264Cpu;
+
+        // Reset subtitle template & styling to configured Settings default (or Cinema Classic)
+        var configuredTpl = _appSettings.SceneCutterDefaultSubtitleTemplateId is > 0
+            ? _templates.FirstOrDefault(t => t.Id == _appSettings.SceneCutterDefaultSubtitleTemplateId.Value)
+            : null;
+        var defaultTpl = configuredTpl
+                         ?? _templates.FirstOrDefault(t => t.Name.Equals("Cinema Classic", StringComparison.OrdinalIgnoreCase))
+                         ?? _templates.FirstOrDefault();
+        if (defaultTpl is not null)
+        {
+            _selectedTemplateId = defaultTpl.Id;
+            _style = defaultTpl.CloneForEdit();
+        }
+        else
+        {
+            _selectedTemplateId = 0;
+            _style = new SubtitleStyleTemplate();
+        }
+
+        _movieFilter = string.Empty;
+        _newTemplateName = string.Empty;
+        _templateFeedback = null;
+        _templateFeedbackError = false;
+        _fontCategoryFilter = "All";
+
+        _selectedAudioTrackOrder = 0;
+        _selectedSubtitleTrackId = null;
+        _subtitleOffsetMs = 0;
+        _loadedCues = [];
+        _inSeconds = 0;
+        _outSeconds = 30;
+        _playheadSeconds = 0;
+        SyncTimecodeTextboxes();
+
+        _loopRegion = true;
+        _showSafeGuides = false;
+        _playbackRateStr = "1";
+        _samplePreviewMode = "auto";
+        _showSampleOnSilence = true;
+        _timelineZoom = 1;
+        _timelinePan = 0;
+
+        _onlyShowCuesNearCut = false;
+        _cueSearch = string.Empty;
+
+        _activeTab = "style";
+        _outputFileName = string.Empty;
+        _outputFormat = SceneOutputFormat.Mp4;
+        _aspectRatio = SceneAspectRatio.Original;
+        _targetResolution = TranscodeResolution.Original;
+        _qualityValue = 20;
+        _preset = "medium";
+        _fadeDurationSeconds = 0;
+        _fadeDurationStr = "0";
+        _normalizeAudio = false;
+        // Use configured default output directory when set in Settings; otherwise save alongside the movie
+        _saveLocation = !string.IsNullOrWhiteSpace(_appSettings.SceneCutterOutputDirectory)
+            ? SceneSaveLocation.ConfiguredOutputDirectory
+            : SceneSaveLocation.MovieFolder;
+
+        _statusMessage = null;
+        _statusError = false;
+        _lastCompletedClipFileName = null;
+    }
+
+    private async Task StartFromScratchAsync()
+    {
+        var previousMovieId = _selectedMovieId;
+
+        try
+        {
+            await JS.InvokeVoidAsync("sceneCutterStudio.destroy");
+        }
+        catch { }
+
+        if (previousMovieId > 0)
+        {
+            try
+            {
+                await MediaStreamRegistry.ReleaseMovieStreamsAsync(previousMovieId);
+            }
+            catch { }
+        }
+
+        _selectedMovieId = 0;
+        _selectedMovie = null;
+        _jsNeedsInit = false;
+        _jsNeedsStyleSync = false;
+        _loadingSubtitleTrack = false;
+        _switchingMovie = false;
+
+        _appSettings = await SettingsService.GetAppSettingsAsync();
+        ResetStudioStateToDefaults();
+        RefreshExportedClips();
+
+        try
+        {
+            await JS.InvokeVoidAsync("sceneCutterStudio.replaceUrlMovieId", 0);
+        }
+        catch { }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_jsNeedsInit && _selectedMovie is not null && !_loading)
+        {
+            _jsNeedsInit = false;
+            _jsNeedsStyleSync = false;
+            await InitializeJsStudioAsync();
+            return;
+        }
+
+        if (_jsNeedsStyleSync && _selectedMovie is not null && !_loading && !_disposed)
+        {
+            _jsNeedsStyleSync = false;
+            await PushStyleToJsCoreAsync(null);
+        }
+    }
+
+    private async Task OnMovieChangedAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var movieId))
+        {
+            if (movieId == 0)
+            {
+                await StartFromScratchAsync();
+            }
+            else if (movieId > 0 && movieId != _selectedMovieId)
+            {
+                await LoadMovieAsync(movieId, isMovieSwitch: true);
+            }
+        }
+    }
+
+    private async Task LoadMovieAsync(int movieId, bool isMovieSwitch = false)
+    {
+        var previousMovieId = _selectedMovieId;
+
+        if (isMovieSwitch)
+        {
+            _switchingMovie = true;
+            StateHasChanged();
+
+            // Immediately stop the previous video player & kill any active server FFmpeg preview stream
+            try
+            {
+                await JS.InvokeVoidAsync("sceneCutterStudio.destroy");
+            }
+            catch { }
+
+            if (previousMovieId > 0)
+            {
+                try
+                {
+                    await MediaStreamRegistry.ReleaseMovieStreamsAsync(previousMovieId);
+                }
+                catch { }
+            }
+        }
+
+        try
+        {
+            _selectedMovieId = movieId;
+            _selectedMovie = await MovieQueries.GetMovieDetailAsync(movieId);
+
+            // Reset all movie-specific studio state cleanly
+            _statusMessage = null;
+            _statusError = false;
+            _lastCompletedClipFileName = null;
+            _loadedCues = [];
+            _subtitleOffsetMs = 0;
+            _timelineZoom = 1;
+            _timelinePan = 0;
+            _cueSearch = string.Empty;
+            _onlyShowCuesNearCut = false;
+            _samplePreviewMode = "auto";
+            _playbackRateStr = "1";
+            _loopRegion = true;
+
+            if (_selectedMovie is null) return;
+
+            // Pick default audio track: Settings preferred language first, else movie's default track, else first track
+            var prefAudioLang = (_appSettings.SceneCutterDefaultAudioLanguageCode ?? string.Empty).Trim();
+            var matchedAudioIdx = !string.IsNullOrWhiteSpace(prefAudioLang)
+                ? _selectedMovie.AudioTracks.FindIndex(a => a.LanguageCode.Equals(prefAudioLang, StringComparison.OrdinalIgnoreCase))
+                : -1;
+            var defAudioIdx = matchedAudioIdx >= 0
+                ? matchedAudioIdx
+                : _selectedMovie.AudioTracks.FindIndex(a => a.IsDefault);
+            _selectedAudioTrackOrder = defAudioIdx >= 0 ? defAudioIdx : 0;
+
+            // Pick default text-burnable subtitle track: Settings preferred language (or "none") first, else movie's default subtitle
+            var prefSubLang = (_appSettings.SceneCutterDefaultSubtitleLanguageCode ?? string.Empty).Trim();
+            MovieSubtitleTrack? chosenSub = null;
+            if (!string.Equals(prefSubLang, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                var burnableSubs = _selectedMovie.SubtitleTracks
+                    .Where(s => !IsBitmapSubtitleCodec(s.Codec))
+                    .ToList();
+
+                if (!string.IsNullOrWhiteSpace(prefSubLang))
+                {
+                    chosenSub = burnableSubs
+                        .Where(s => s.LanguageCode.Equals(prefSubLang, StringComparison.OrdinalIgnoreCase))
+                        .OrderByDescending(s => s.IsDefault)
+                        .FirstOrDefault();
+                }
+
+                chosenSub ??= burnableSubs
+                    .OrderByDescending(s => s.IsDefault)
+                    .FirstOrDefault();
+            }
+
+            _selectedSubtitleTrackId = chosenSub?.Id;
+
+            if (_selectedSubtitleTrackId is > 0)
+            {
+                _loadedCues = await SceneCutterService.GetSubtitleCuesAsync(_selectedSubtitleTrackId.Value);
+
+                // Only auto-switch templates by language when user left Default Subtitle Style on "Auto" in Settings
+                var hasExplicitDefaultTemplate = _appSettings.SceneCutterDefaultSubtitleTemplateId is > 0 &&
+                                                 _templates.Any(t => t.Id == _appSettings.SceneCutterDefaultSubtitleTemplateId.Value);
+
+                if (!hasExplicitDefaultTemplate)
+                {
+                    if (chosenSub is not null && chosenSub.LanguageCode.Equals("ar", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var arTpl = _templates.FirstOrDefault(t => t.Name.Contains("Arabic", StringComparison.OrdinalIgnoreCase));
+                        if (arTpl is not null)
+                        {
+                            _selectedTemplateId = arTpl.Id;
+                            _style = arTpl.CloneForEdit();
+                        }
+                    }
+                    else if (isMovieSwitch && _templates.Count > 0 && IsArabicFontName(_style.FontFamily))
+                    {
+                        var classic = _templates.FirstOrDefault(t => t.Name.Equals("Cinema Classic", StringComparison.OrdinalIgnoreCase)) ?? _templates[0];
+                        _selectedTemplateId = classic.Id;
+                        _style = classic.CloneForEdit();
+                    }
+                }
+            }
+
+            // Pick a smart initial 30s cut window anchored on dialogue when available
+            var dur = MovieDuration;
+            if (_loadedCues.Count > 5)
+            {
+                var anchor = _loadedCues[Math.Min(5, _loadedCues.Count - 1)];
+                _inSeconds = Math.Max(0, Math.Floor(anchor.StartSeconds));
+            }
+            else
+            {
+                _inSeconds = dur > 120 ? 60 : 0;
+            }
+            _outSeconds = Math.Min(dur, _inSeconds + Math.Min(30, Math.Max(5, dur - _inSeconds)));
+            _playheadSeconds = _inSeconds;
+            SyncTimecodeTextboxes();
+            UpdateDefaultOutputFileName();
+
+            if (isMovieSwitch)
+            {
+                // Keep URL query param in sync without full Blazor navigation reload
+                try
+                {
+                    await JS.InvokeVoidAsync("sceneCutterStudio.replaceUrlMovieId", movieId);
+                }
+                catch { }
+            }
+
+            _jsNeedsInit = true;
+        }
+        finally
+        {
+            _switchingMovie = false;
+        }
+    }
+
+    private async Task InitializeJsStudioAsync()
+    {
+        if (_selectedMovie is null) return;
+        _dotNetRef ??= DotNetObjectReference.Create(this);
+
+        var isDirectPlay = _selectedMovie.AudioTracks.Count <= 1 &&
+                           string.Equals(_selectedMovie.Container, "mp4", StringComparison.OrdinalIgnoreCase) &&
+                           string.Equals(_selectedMovie.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase);
+
+        var selectedSubTrack = _selectedSubtitleTrackId is > 0
+            ? _selectedMovie.SubtitleTracks.FirstOrDefault(s => s.Id == _selectedSubtitleTrackId.Value)
+            : null;
+
+        var config = new
+        {
+            rootId = "scene-cutter-root",
+            videoId = "nle-video-player",
+            movieId = _selectedMovie.Id,
+            durationSeconds = MovieDuration,
+            isDirectPlay,
+            audioTrackIndex = _selectedAudioTrackOrder,
+            inSeconds = _inSeconds,
+            outSeconds = _outSeconds,
+            subtitleEnabled = _selectedSubtitleTrackId is > 0,
+            subtitleLang = selectedSubTrack?.LanguageCode ?? "",
+            subtitleOffsetMs = _subtitleOffsetMs,
+            samplePreviewMode = _samplePreviewMode,
+            showSampleOnSilence = _showSampleOnSilence,
+            showSafeGuides = _showSafeGuides,
+            aspectRatio = (int)_aspectRatio,
+            fadeDurationSeconds = _fadeDurationSeconds,
+            style = BuildJsStylePayload(),
+            cues = _loadedCues,
+            fonts = _fonts.Where(f => f.IsCustomUploaded).Select(f => new { name = f.Name, isCustomUploaded = f.IsCustomUploaded, fileName = f.FileName })
+        };
+
+        await SafeJsInvokeAsync("sceneCutterStudio.init", config, _dotNetRef);
+    }
+
+    private async Task SafeJsInvokeAsync(string identifier, params object?[] args)
+    {
+        if (_disposed) return;
+        try
+        {
+            await JS.InvokeVoidAsync(identifier, args);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "[UI:SceneCutter] Ignored JS interop error for {Identifier}", identifier);
+        }
+    }
+
+    private object BuildJsStylePayload()
+    {
+        var fontOpt = GetCurrentFontOption();
+        return new
+        {
+            fontFamily = _style.FontFamily,
+            cssFamily = fontOpt.CssFamily,
+            fontSize = _style.FontSize,
+            textColorHex = _style.TextColorHex,
+            bold = _style.Bold,
+            italic = _style.Italic,
+            uppercase = _style.Uppercase,
+            backgroundStyle = (int)_style.BackgroundStyle,
+            backgroundColorHex = _style.BackgroundColorHex,
+            backgroundOpacity = _style.BackgroundOpacity,
+            outlineColorHex = _style.OutlineColorHex,
+            outlineWidth = _style.OutlineWidth,
+            shadowDepth = _style.ShadowDepth,
+            alignment = (int)_style.Alignment,
+            marginV = _style.MarginV,
+            marginH = _style.MarginH,
+            letterSpacing = _style.LetterSpacing,
+            directionMode = (int)_style.DirectionMode
+        };
+    }
+
+    private async Task PushStyleToJsAsync(string? toastText = null)
+    {
+        if (_disposed) return;
+        _jsNeedsStyleSync = true;
+        await PushStyleToJsCoreAsync(toastText);
+    }
+
+    private async Task PushStyleToJsCoreAsync(string? toastText)
+    {
+        await SafeJsInvokeAsync(
+            "sceneCutterStudio.updateStyle",
+            BuildJsStylePayload(),
+            _subtitleOffsetMs,
+            _samplePreviewMode,
+            _showSampleOnSilence,
+            (int)_aspectRatio,
+            _showSafeGuides,
+            _fadeDurationSeconds,
+            toastText);
+    }
+
+    private async Task PushRangeToJsAsync()
+    {
+        SyncTimecodeTextboxes();
+        UpdateDefaultOutputFileName();
+        await SafeJsInvokeAsync("sceneCutterStudio.setRange", _inSeconds, _outSeconds);
+    }
+
+    [JSInvokable]
+    public void OnTimelineRangeChanged(double inSec, double outSec, double playheadSec)
+    {
+        _inSeconds = Math.Clamp(inSec, 0, Math.Max(0, MovieDuration - 0.5));
+        _outSeconds = Math.Clamp(outSec, _inSeconds + 0.5, MovieDuration);
+        _playheadSeconds = playheadSec;
+        SyncTimecodeTextboxes();
+        UpdateDefaultOutputFileName();
+        StateHasChanged();
+    }
+
+    [JSInvokable]
+    public void OnPlayheadUpdated(double playheadSec)
+    {
+        _playheadSeconds = playheadSec;
+        StateHasChanged();
+    }
+
+    // Transport & Timeline Actions
+    private Task TogglePlayAsync() => SafeJsInvokeAsync("sceneCutterStudio.togglePlay");
+    private Task StepByAsync(double delta) => SafeJsInvokeAsync("sceneCutterStudio.stepBy", delta);
+    private Task JumpToInAsync() => SafeJsInvokeAsync("sceneCutterStudio.seekTo", _inSeconds, false);
+    private Task JumpToOutAsync() => SafeJsInvokeAsync("sceneCutterStudio.seekTo", Math.Max(0, _outSeconds - 0.1), false);
+    private Task PreviewCutRegionAsync() => SafeJsInvokeAsync("sceneCutterStudio.seekTo", _inSeconds, true);
+    private Task SeekToSecondsAsync(double sec, bool play) => SafeJsInvokeAsync("sceneCutterStudio.seekTo", sec, play);
+    private Task MarkInAtPlayheadAsync() => SafeJsInvokeAsync("sceneCutterStudio.markInAtPlayhead");
+    private Task MarkOutAtPlayheadAsync() => SafeJsInvokeAsync("sceneCutterStudio.markOutAtPlayhead");
+    private Task ToggleFullscreenAsync() => SafeJsInvokeAsync("sceneCutterStudio.toggleFullscreen");
+
+    private async Task ToggleLoopRegionAsync()
+    {
+        _loopRegion = !_loopRegion;
+        await SafeJsInvokeAsync("sceneCutterStudio.setLoopRegion", _loopRegion);
+    }
+
+    private async Task ToggleSafeGuidesAsync()
+    {
+        _showSafeGuides = !_showSafeGuides;
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnPlaybackRateChangedAsync(ChangeEventArgs e)
+    {
+        _playbackRateStr = e.Value?.ToString() ?? "1";
+        if (double.TryParse(_playbackRateStr, NumberStyles.Float, CultureInfo.InvariantCulture, out var rate))
+        {
+            await SafeJsInvokeAsync("sceneCutterStudio.setPlaybackRate", rate);
+        }
+    }
+
+    private async Task ApplyQuickDurationAsync(double seconds)
+    {
+        _outSeconds = Math.Min(MovieDuration, _inSeconds + seconds);
+        await PushRangeToJsAsync();
+    }
+
+    private async Task OnZoomSliderInputAsync(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var z))
+        {
+            _timelineZoom = Math.Clamp(z, 1, 30);
+            await SafeJsInvokeAsync("sceneCutterStudio.setZoom", _timelineZoom);
+        }
+    }
+
+    private async Task OnPanSliderInputAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var p))
+        {
+            _timelinePan = Math.Clamp(p, 0, 1000);
+            await SafeJsInvokeAsync("sceneCutterStudio.panTimeline", _timelinePan / 1000.0);
+        }
+    }
+
+    private async Task ZoomToCutAsync()
+    {
+        var cutLen = Math.Max(2, _outSeconds - _inSeconds);
+        _timelineZoom = Math.Clamp(MovieDuration / Math.Min(MovieDuration, cutLen * 2.2), 1, 30);
+        await SafeJsInvokeAsync("sceneCutterStudio.zoomToCut");
+    }
+
+    private async Task ResetZoomAsync()
+    {
+        _timelineZoom = 1;
+        _timelinePan = 0;
+        await SafeJsInvokeAsync("sceneCutterStudio.setZoom", 1);
+    }
+
+    // Precision Sliders & Timecode Textboxes
+    private async Task OnInSliderInputAsync(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
+        {
+            _inSeconds = Math.Clamp(val, 0, Math.Max(0, MovieDuration - 0.5));
+            if (_outSeconds <= _inSeconds + 0.5)
+                _outSeconds = Math.Min(MovieDuration, _inSeconds + 5);
+            await PushRangeToJsAsync();
+        }
+    }
+
+    private async Task OnOutSliderInputAsync(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
+        {
+            _outSeconds = Math.Clamp(val, 0.5, MovieDuration);
+            if (_inSeconds >= _outSeconds - 0.5)
+                _inSeconds = Math.Max(0, _outSeconds - 5);
+            await PushRangeToJsAsync();
+        }
+    }
+
+    private async Task OnInTextChangedAsync(ChangeEventArgs e)
+    {
+        if (AssSubtitleGenerator.TryParseTimecode(e.Value?.ToString(), out var sec))
+        {
+            _inSeconds = Math.Clamp(sec, 0, Math.Max(0, MovieDuration - 0.5));
+            if (_outSeconds <= _inSeconds + 0.5)
+                _outSeconds = Math.Min(MovieDuration, _inSeconds + 10);
+            await PushRangeToJsAsync();
+            await SafeJsInvokeAsync("sceneCutterStudio.seekTo", _inSeconds, false);
+        }
+        else
+        {
+            SyncTimecodeTextboxes();
+        }
+    }
+
+    private async Task OnOutTextChangedAsync(ChangeEventArgs e)
+    {
+        if (AssSubtitleGenerator.TryParseTimecode(e.Value?.ToString(), out var sec))
+        {
+            _outSeconds = Math.Clamp(sec, 0.5, MovieDuration);
+            if (_inSeconds >= _outSeconds - 0.5)
+                _inSeconds = Math.Max(0, _outSeconds - 10);
+            await PushRangeToJsAsync();
+            await SafeJsInvokeAsync("sceneCutterStudio.seekTo", Math.Max(0, _outSeconds - 0.1), false);
+        }
+        else
+        {
+            SyncTimecodeTextboxes();
+        }
+    }
+
+    private async Task OnDurationTextChangedAsync(ChangeEventArgs e)
+    {
+        if (AssSubtitleGenerator.TryParseTimecode(e.Value?.ToString(), out var dur) && dur >= 0.5)
+        {
+            _outSeconds = Math.Min(MovieDuration, _inSeconds + dur);
+            await PushRangeToJsAsync();
+        }
+        else
+        {
+            SyncTimecodeTextboxes();
+        }
+    }
+
+    private async Task NudgeInAsync(double delta)
+    {
+        _inSeconds = Math.Clamp(_inSeconds + delta, 0, Math.Max(0, _outSeconds - 0.5));
+        await PushRangeToJsAsync();
+        await SafeJsInvokeAsync("sceneCutterStudio.seekTo", _inSeconds, false);
+    }
+
+    private async Task NudgeOutAsync(double delta)
+    {
+        _outSeconds = Math.Clamp(_outSeconds + delta, _inSeconds + 0.5, MovieDuration);
+        await PushRangeToJsAsync();
+        await SafeJsInvokeAsync("sceneCutterStudio.seekTo", Math.Max(0, _outSeconds - 0.1), false);
+    }
+
+    private async Task SetInFromCueAsync(double sec)
+    {
+        _inSeconds = Math.Clamp(sec, 0, Math.Max(0, MovieDuration - 0.5));
+        if (_outSeconds <= _inSeconds + 0.5)
+            _outSeconds = Math.Min(MovieDuration, _inSeconds + 15);
+        await PushRangeToJsAsync();
+        await SafeJsInvokeAsync("sceneCutterStudio.seekTo", _inSeconds, true);
+    }
+
+    private async Task SetOutFromCueAsync(double sec)
+    {
+        _outSeconds = Math.Clamp(sec + 0.25, 0.5, MovieDuration);
+        if (_inSeconds >= _outSeconds - 0.5)
+            _inSeconds = Math.Max(0, _outSeconds - 15);
+        await PushRangeToJsAsync();
+    }
+
+    // Track Selection — immediately applies to live preview!
+    private async Task SelectAudioTrackAsync(int trackOrder)
+    {
+        _selectedAudioTrackOrder = trackOrder;
+        await SafeJsInvokeAsync("sceneCutterStudio.setAudioTrack", trackOrder, SelectedAudioLabel);
+    }
+
+    private async Task SelectSubtitleTrackAsync(int? subtitleTrackId)
+    {
+        _selectedSubtitleTrackId = subtitleTrackId;
+        _subtitleOffsetMs = 0;
+        _samplePreviewMode = "auto";
+
+        var track = subtitleTrackId is > 0
+            ? _selectedMovie?.SubtitleTracks.FirstOrDefault(s => s.Id == subtitleTrackId.Value)
+            : null;
+
+        if (subtitleTrackId is > 0)
+        {
+            _loadingSubtitleTrack = true;
+            StateHasChanged();
+            try
+            {
+                _loadedCues = await SceneCutterService.GetSubtitleCuesAsync(subtitleTrackId.Value);
+            }
+            finally
+            {
+                _loadingSubtitleTrack = false;
+            }
+        }
+        else
+        {
+            _loadedCues = [];
+        }
+
+        var toast = track is null
+            ? "Subtitle: Off (Clean Video)"
+            : $"Subtitle: {track.LanguageName} ({_loadedCues.Count} cues)";
+
+        await SafeJsInvokeAsync(
+            "sceneCutterStudio.setCues",
+            _loadedCues,
+            subtitleTrackId is > 0,
+            _subtitleOffsetMs,
+            track?.LanguageCode ?? "",
+            toast);
+
+        await PushStyleToJsAsync();
+    }
+
+    private async Task AdjustOffsetAsync(int deltaMs) => await SetOffsetAsync(_subtitleOffsetMs + deltaMs);
+
+    private async Task OnOffsetSliderInputAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var ms))
+            await SetOffsetAsync(ms);
+    }
+
+    private async Task SetOffsetAsync(int ms)
+    {
+        _subtitleOffsetMs = Math.Clamp(ms, -15000, 15000);
+        var track = _selectedSubtitleTrackId is > 0
+            ? _selectedMovie?.SubtitleTracks.FirstOrDefault(s => s.Id == _selectedSubtitleTrackId.Value)
+            : null;
+        await SafeJsInvokeAsync(
+            "sceneCutterStudio.setCues",
+            _loadedCues,
+            _selectedSubtitleTrackId is > 0,
+            _subtitleOffsetMs,
+            track?.LanguageCode ?? "",
+            $"Subtitle Offset: {(_subtitleOffsetMs >= 0 ? "+" : "")}{_subtitleOffsetMs} ms");
+    }
+
+    // Template Management
+    private async Task ApplyTemplateAsync(SubtitleStyleTemplate tpl)
+    {
+        _selectedTemplateId = tpl.Id;
+        _style = tpl.CloneForEdit();
+        _templateFeedback = null;
+        if (!tpl.IsBuiltIn)
+            _newTemplateName = tpl.Name;
+        await PushStyleToJsAsync($"Template: {tpl.Name}");
+    }
+
+    private async Task SaveAsNewTemplateAsync()
+    {
+        _templateFeedback = null;
+        _templateFeedbackError = false;
+        try
+        {
+            var toSave = _style.CloneForEdit();
+            toSave.Id = 0;
+            toSave.IsBuiltIn = false;
+            toSave.Name = _newTemplateName.Trim();
+            toSave.Description = $"Custom · {toSave.FontFamily} {toSave.FontSize}px · {toSave.BackgroundStyle}";
+
+            var saved = await TemplateService.SaveTemplateAsync(toSave);
+            _templates = await TemplateService.GetTemplatesAsync();
+            _selectedTemplateId = saved.Id;
+            _style = saved.CloneForEdit();
+            _templateFeedback = $"Saved custom template '{saved.Name}'.";
+        }
+        catch (Exception ex)
+        {
+            _templateFeedback = ex.Message;
+            _templateFeedbackError = true;
+        }
+    }
+
+    private async Task UpdateSelectedCustomTemplateAsync()
+    {
+        var current = SelectedCustomTemplate;
+        if (current is null) return;
+        _templateFeedback = null;
+        _templateFeedbackError = false;
+        try
+        {
+            var toSave = _style.CloneForEdit();
+            toSave.Id = current.Id;
+            toSave.IsBuiltIn = false;
+            toSave.Name = string.IsNullOrWhiteSpace(_newTemplateName) ? current.Name : _newTemplateName.Trim();
+            toSave.Description = $"Custom · {toSave.FontFamily} {toSave.FontSize}px · {toSave.BackgroundStyle}";
+
+            var saved = await TemplateService.SaveTemplateAsync(toSave);
+            _templates = await TemplateService.GetTemplatesAsync();
+            _selectedTemplateId = saved.Id;
+            _style = saved.CloneForEdit();
+            _templateFeedback = $"Updated '{saved.Name}'.";
+        }
+        catch (Exception ex)
+        {
+            _templateFeedback = ex.Message;
+            _templateFeedbackError = true;
+        }
+    }
+
+    private async Task DeleteTemplateAsync(SubtitleStyleTemplate tpl)
+    {
+        if (tpl.IsBuiltIn) return;
+        if (await TemplateService.DeleteTemplateAsync(tpl.Id))
+        {
+            _templates = await TemplateService.GetTemplatesAsync();
+            if (_selectedTemplateId == tpl.Id && _templates.Count > 0)
+            {
+                _selectedTemplateId = _templates[0].Id;
+            }
+            _templateFeedback = $"Deleted template '{tpl.Name}'.";
+            _templateFeedbackError = false;
+        }
+    }
+
+    // Custom Font Upload
+    private async Task OnCustomFontUploadedAsync(InputFileChangeEventArgs e)
+    {
+        var file = e.File;
+        if (file is null) return;
+        try
+        {
+            await using var stream = file.OpenReadStream(maxAllowedSize: 15 * 1024 * 1024);
+            var added = await SceneCutterService.SaveCustomFontAsync(file.Name, stream);
+            _fonts = SceneCutterService.GetAvailableFonts().ToList();
+            _style.FontFamily = added.Name;
+            await JS.InvokeVoidAsync("sceneCutterStudio.registerCustomFonts", new[] { new { name = added.Name, isCustomUploaded = true, fileName = added.FileName } });
+            await PushStyleToJsAsync();
+            _templateFeedback = $"Uploaded font '{added.Name}' — ready for live preview & FFmpeg burn-in!";
+            _templateFeedbackError = false;
+        }
+        catch (Exception ex)
+        {
+            _templateFeedback = $"Font upload failed: {ex.Message}";
+            _templateFeedbackError = true;
+        }
+    }
+
+    // Style Controls Handlers
+    private async Task OnSamplePreviewModeChangedAsync(ChangeEventArgs e)
+    {
+        _samplePreviewMode = e.Value?.ToString() ?? "auto";
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnShowSampleOnSilenceChangedAsync(ChangeEventArgs e)
+    {
+        _showSampleOnSilence = e.Value is bool b ? b : string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnFontChangedAsync(ChangeEventArgs e)
+    {
+        _style.FontFamily = e.Value?.ToString() ?? "Arial";
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnFontSizeInputAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var sz))
+        {
+            _style.FontSize = Math.Clamp(sz, 14, 120);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task ToggleBoldAsync() { _style.Bold = !_style.Bold; await PushStyleToJsAsync(); }
+    private async Task ToggleItalicAsync() { _style.Italic = !_style.Italic; await PushStyleToJsAsync(); }
+    private async Task ToggleUppercaseAsync() { _style.Uppercase = !_style.Uppercase; await PushStyleToJsAsync(); }
+
+    private async Task OnDirectionChangedAsync(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<SubtitleDirectionMode>(e.Value?.ToString(), out var d))
+        {
+            _style.DirectionMode = d;
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task OnTextColorInputAsync(ChangeEventArgs e) => await SetTextColorAsync(e.Value?.ToString() ?? "#FFFFFF");
+
+    private async Task OnTextColorHexInputAsync(ChangeEventArgs e)
+    {
+        var raw = (e.Value?.ToString() ?? "").Trim();
+        if (IsValidHexColor(raw))
+            await SetTextColorAsync(raw.StartsWith('#') ? raw : "#" + raw);
+    }
+
+    private async Task SetTextColorAsync(string hex)
+    {
+        _style.TextColorHex = hex;
+        await PushStyleToJsAsync();
+    }
+
+    private async Task SetBackgroundStyleAsync(SubtitleBackgroundStyle bg)
+    {
+        _style.BackgroundStyle = bg;
+        await PushStyleToJsAsync($"Background: {bg}");
+    }
+
+    private async Task OnBgColorInputAsync(ChangeEventArgs e) => await SetBgColorAsync(e.Value?.ToString() ?? "#000000");
+
+    private async Task OnBgColorHexInputAsync(ChangeEventArgs e)
+    {
+        var raw = (e.Value?.ToString() ?? "").Trim();
+        if (IsValidHexColor(raw))
+            await SetBgColorAsync(raw.StartsWith('#') ? raw : "#" + raw);
+    }
+
+    private static bool IsValidHexColor(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return false;
+        var h = s.Trim().TrimStart('#');
+        return (h.Length == 3 || h.Length == 6) && h.All(c => Uri.IsHexDigit(c));
+    }
+
+    private async Task SetBgColorAsync(string hex)
+    {
+        _style.BackgroundColorHex = hex;
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnBgOpacityInputAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var op))
+        {
+            _style.BackgroundOpacity = Math.Clamp(op, 0, 100);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task OnOutlineColorInputAsync(ChangeEventArgs e)
+    {
+        _style.OutlineColorHex = e.Value?.ToString() ?? "#000000";
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnOutlineWidthInputAsync(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var ow))
+        {
+            _style.OutlineWidth = Math.Clamp(ow, 0, 10);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task OnShadowDepthInputAsync(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sh))
+        {
+            _style.ShadowDepth = Math.Clamp(sh, 0, 10);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task SetAlignmentAsync(SubtitleAlignment align)
+    {
+        _style.Alignment = align;
+        await PushStyleToJsAsync();
+    }
+
+    private async Task OnMarginVInputAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var mv))
+        {
+            _style.MarginV = Math.Clamp(mv, 0, 350);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task OnMarginHInputAsync(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var mh))
+        {
+            _style.MarginH = Math.Clamp(mh, 0, 300);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task OnLetterSpacingInputAsync(ChangeEventArgs e)
+    {
+        if (double.TryParse(e.Value?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var ls))
+        {
+            _style.LetterSpacing = Math.Clamp(ls, -2, 10);
+            await PushStyleToJsAsync();
+        }
+    }
+
+    private async Task OnAspectRatioChangedAsync(ChangeEventArgs e)
+    {
+        if (Enum.TryParse<SceneAspectRatio>(e.Value?.ToString(), out var ar))
+        {
+            _aspectRatio = ar;
+            var label = ar switch
+            {
+                SceneAspectRatio.Vertical9x16Blur => "Framing: 9:16 Blur Fill",
+                SceneAspectRatio.Vertical9x16Crop => "Framing: 9:16 Center Crop",
+                SceneAspectRatio.Square1x1 => "Framing: 1:1 Square",
+                SceneAspectRatio.Cinema21x9 => "Framing: 21:9 Cinema",
+                _ => "Framing: Original"
+            };
+            await PushStyleToJsAsync(label);
+        }
+    }
+
+    private async Task OnFadeChangedAsync(ChangeEventArgs e)
+    {
+        _fadeDurationStr = e.Value?.ToString() ?? "0";
+        double.TryParse(_fadeDurationStr, NumberStyles.Float, CultureInfo.InvariantCulture, out _fadeDurationSeconds);
+        await PushStyleToJsAsync(_fadeDurationSeconds > 0 ? $"Fade In/Out: {_fadeDurationSeconds:0.#}s" : "Fade: Off");
+    }
+
+    // Export / Render Job
+    private async Task QueueRenderClipAsync()
+    {
+        if (_selectedMovie is null || _rendering) return;
+        _statusMessage = null;
+        _statusError = false;
+        _lastCompletedClipFileName = null;
+
+        try
+        {
+            var req = new SceneCutRequest(
+                MovieId: _selectedMovie.Id,
+                MovieTitle: _selectedMovie.Title,
+                SourceMediaPath: _selectedMovie.FilePath,
+                SourceVideoCodec: _selectedMovie.VideoCodec,
+                SourceWidth: _selectedMovie.Width ?? 1920,
+                SourceHeight: _selectedMovie.Height ?? 1080,
+                StartSeconds: _inSeconds,
+                EndSeconds: _outSeconds,
+                AudioTrackOrder: _selectedAudioTrackOrder,
+                SubtitleTrackId: _selectedSubtitleTrackId,
+                SubtitleOffsetMs: _subtitleOffsetMs,
+                SubtitleStyle: _style.CloneForEdit(),
+                OutputFileName: _outputFileName,
+                OutputFormat: _outputFormat,
+                AspectRatio: _aspectRatio,
+                TargetResolution: _targetResolution,
+                VideoCodec: _videoCodec,
+                QualityValue: _qualityValue,
+                Preset: _preset,
+                FadeDurationSeconds: _fadeDurationSeconds,
+                NormalizeAudio: _normalizeAudio,
+                SaveLocation: _saveLocation,
+                ConfiguredOutputDirectory: _appSettings.SceneCutterOutputDirectory);
+
+            var jobId = Guid.NewGuid();
+            var title = $"Cut Scene: {_selectedMovie.Title} ({FormatClipDuration(_outSeconds - _inSeconds)})";
+
+            _activeRenderJobId = jobId;
+            _rendering = true;
+
+            Logger.LogInformation("[UI:SceneCutter] Queueing {Title}", title);
+            await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+                jobId,
+                BackgroundJobType.SceneCut,
+                title,
+                MovieId: _selectedMovie.Id,
+                SceneCutRequest: req));
+        }
+        catch (Exception ex)
+        {
+            _rendering = false;
+            _statusMessage = $"Failed to start scene cut: {ex.Message}";
+            _statusError = true;
+        }
+    }
+
+    private void CancelActiveRender()
+    {
+        if (_activeRenderJobId is not null)
+        {
+            JobQueue.TryCancelJob(_activeRenderJobId.Value);
+        }
+    }
+
+    private void HandleJobProgress(JobProgressUpdate update)
+    {
+        if (_disposed || _activeRenderJobId is null || update.JobId != _activeRenderJobId.Value)
+            return;
+
+        _activeRenderJob = update;
+
+        if (update.Status == BackgroundJobStatus.Completed)
+        {
+            _rendering = false;
+            _statusMessage = update.Message;
+            _statusError = false;
+            _lastCompletedClipFileName = update.OutputClipFileName;
+            RefreshExportedClips();
+        }
+        else if (update.Status is BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
+        {
+            _rendering = false;
+            _statusMessage = update.Message;
+            _statusError = true;
+        }
+
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    // Exported Clips Management
+    private void RefreshExportedClips()
+    {
+        _exportedClips = SceneCutterService.GetExportedClips(_appSettings.SceneCutterOutputDirectory).ToList();
+    }
+
+    private void OpenClipPreviewModal(string fileName) => _previewModalClipFileName = fileName;
+    private void CloseClipPreviewModal() => _previewModalClipFileName = null;
+
+    private void DeleteClip(string fileName)
+    {
+        if (SceneCutterService.DeleteExportedClip(fileName, _appSettings.SceneCutterOutputDirectory))
+        {
+            if (_lastCompletedClipFileName == fileName) _lastCompletedClipFileName = null;
+            RefreshExportedClips();
+        }
+    }
+
+    // Helpers
+    private void SyncTimecodeTextboxes()
+    {
+        _inText = AssSubtitleGenerator.FormatTimecode(_inSeconds);
+        _outText = AssSubtitleGenerator.FormatTimecode(_outSeconds);
+        _durationText = AssSubtitleGenerator.FormatTimecode(Math.Max(0, _outSeconds - _inSeconds));
+    }
+
+    private void UpdateDefaultOutputFileName()
+    {
+        if (_selectedMovie is null) return;
+        var cleanTitle = string.Concat(_selectedMovie.Title.Select(c => char.IsLetterOrDigit(c) || c == ' ' ? c : '_')).Trim().Replace(' ', '_');
+        var inTs = TimeSpan.FromSeconds(Math.Max(0, _inSeconds));
+        var outTs = TimeSpan.FromSeconds(Math.Max(0, _outSeconds));
+        _outputFileName = $"{cleanTitle}_{(int)inTs.TotalHours:00}-{inTs.Minutes:00}-{inTs.Seconds:00}_to_{(int)outTs.TotalHours:00}-{outTs.Minutes:00}-{outTs.Seconds:00}";
+    }
+
+    private FontOption GetCurrentFontOption() =>
+        _fonts.FirstOrDefault(f => f.Name.Equals(_style.FontFamily, StringComparison.OrdinalIgnoreCase))
+        ?? _fonts.FirstOrDefault()
+        ?? new FontOption("Arial", "Arial", "English", "'Arial', sans-serif", "Preview", false, false);
+
+    private static bool IsArabicFontName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) &&
+        (name.Contains("Cairo", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Amiri", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Tajawal", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Almarai", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Arabic", StringComparison.OrdinalIgnoreCase) ||
+         name.Contains("Readex", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsBitmapSubtitleCodec(string? codec)
+    {
+        if (string.IsNullOrWhiteSpace(codec)) return false;
+        var c = codec.ToLowerInvariant();
+        return c.Contains("pgs") || c.Contains("dvd_subtitle") || c.Contains("vobsub") || c.Contains("dvb_subtitle");
+    }
+
+    private static string GetBackgroundStyleTooltip(SubtitleBackgroundStyle bg) => bg switch
+    {
+        SubtitleBackgroundStyle.None => "Classic cinema style: transparent background with crisp letter outline and drop shadow",
+        SubtitleBackgroundStyle.SoftShadow => "Minimal borderless text elevated with a soft dark shadow behind the letters",
+        SubtitleBackgroundStyle.TranslucentBox => "Semi-transparent colored box behind each subtitle line (great over bright scenes)",
+        SubtitleBackgroundStyle.OpaqueBox => "100% solid high-contrast box behind text for maximum readability (TV / broadcast look)",
+        SubtitleBackgroundStyle.RoundedPill => "Modern generously padded dark pill backdrop suited for streaming and social clips",
+        SubtitleBackgroundStyle.CinemaBar => "Full-width horizontal lower-third band spanning across the entire video width",
+        _ => "Subtitle background style"
+    };
+
+    private static string FormatClipDuration(double seconds)
+    {
+        if (seconds < 0) seconds = 0;
+        var ts = TimeSpan.FromSeconds(seconds);
+        if (ts.TotalHours >= 1)
+            return $"{(int)ts.TotalHours}h {ts.Minutes:00}m {ts.Seconds:00}s";
+        return ts.TotalMinutes >= 1
+            ? $"{ts.Minutes}m {ts.Seconds:00}.{ts.Milliseconds / 100}s"
+            : $"{ts.Seconds}.{ts.Milliseconds / 100}s";
+    }
+
+    private static string BuildTemplateMiniPreviewStyle(SubtitleStyleTemplate tpl)
+    {
+        return tpl.BackgroundStyle == SubtitleBackgroundStyle.CinemaBar
+            ? $"background:linear-gradient(180deg, #1e293b 0%, #0f172a 58%, {tpl.BackgroundColorHex} 58%, {tpl.BackgroundColorHex} 88%, #0f172a 88%);"
+            : "background:linear-gradient(135deg, #1e293b 0%, #0b1120 100%);";
+    }
+
+    private string BuildTemplateMiniTextStyle(SubtitleStyleTemplate tpl)
+    {
+        var fontOpt = _fonts.FirstOrDefault(f => f.Name.Equals(tpl.FontFamily, StringComparison.OrdinalIgnoreCase));
+        var cssFam = fontOpt?.CssFamily ?? $"'{tpl.FontFamily}', sans-serif";
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"font-family:{cssFam};color:{tpl.TextColorHex};font-weight:{(tpl.Bold ? "700" : "400")};");
+        if (tpl.Italic) sb.Append("font-style:italic;");
+
+        switch (tpl.BackgroundStyle)
+        {
+            case SubtitleBackgroundStyle.OpaqueBox:
+                sb.Append($"background:{tpl.BackgroundColorHex};padding:2px 7px;border-radius:2px;");
+                break;
+            case SubtitleBackgroundStyle.TranslucentBox:
+                sb.Append($"background:{tpl.BackgroundColorHex}bf;padding:2px 7px;border-radius:3px;");
+                break;
+            case SubtitleBackgroundStyle.RoundedPill:
+                sb.Append($"background:{tpl.BackgroundColorHex}d4;padding:2px 9px;border-radius:999px;");
+                break;
+            default:
+                sb.Append($"text-shadow:1px 1px 0 {tpl.OutlineColorHex}, -1px -1px 0 {tpl.OutlineColorHex}, 1px -1px 0 {tpl.OutlineColorHex}, -1px 1px 0 {tpl.OutlineColorHex};");
+                break;
+        }
+        return sb.ToString();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        ProgressNotifier.OnProgress -= HandleJobProgress;
+        try
+        {
+            await JS.InvokeVoidAsync("sceneCutterStudio.destroy");
+        }
+        catch { }
+        if (_selectedMovieId > 0)
+        {
+            try
+            {
+                await MediaStreamRegistry.ReleaseMovieStreamsAsync(_selectedMovieId);
+            }
+            catch { }
+        }
+        _dotNetRef?.Dispose();
+    }
+}

@@ -74,7 +74,8 @@ public class BackgroundJobQueue(
             {
                 StartedAtUtc = startedAt,
                 CompletedAtUtc = completedAt,
-                TranscodeRequest = existing?.TranscodeRequest ?? update.TranscodeRequest
+                TranscodeRequest = existing?.TranscodeRequest ?? update.TranscodeRequest,
+                OutputClipFileName = update.OutputClipFileName ?? existing?.OutputClipFileName
             };
         }
 

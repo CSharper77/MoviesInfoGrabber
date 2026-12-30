@@ -445,7 +445,8 @@ public class FfmpegMediaInspector(
     public async Task<string?> ExtractSubtitleAsVttAsync(
         string mediaFilePath,
         int subtitleStreamIndex,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? subtitleTrackOrder = null)
     {
         var settings = await settingsService.GetAppSettingsAsync(cancellationToken);
         var ffmpeg = settings.FfmpegPath;
@@ -460,10 +461,26 @@ public class FfmpegMediaInspector(
         };
 
         var result = await ProcessRunner.RunAsync(ffmpeg, args, cancellationToken: cancellationToken);
-        if (!result.StartedSuccessfully || result.ExitCode != 0)
-            return null;
+        if (result.StartedSuccessfully && result.ExitCode == 0 && !string.IsNullOrWhiteSpace(result.StandardOutput))
+            return result.StandardOutput;
 
-        return result.StandardOutput;
+        // Fallback: map by 0-based subtitle stream order (handles MKV track ID vs FFmpeg stream index mismatches)
+        if (subtitleTrackOrder is >= 0)
+        {
+            var fallbackArgs = new[]
+            {
+                "-v", "error",
+                "-i", mediaFilePath,
+                "-map", $"0:s:{subtitleTrackOrder.Value}",
+                "-f", "webvtt",
+                "-"
+            };
+            var fallback = await ProcessRunner.RunAsync(ffmpeg, fallbackArgs, cancellationToken: cancellationToken);
+            if (fallback.StartedSuccessfully && fallback.ExitCode == 0 && !string.IsNullOrWhiteSpace(fallback.StandardOutput))
+                return fallback.StandardOutput;
+        }
+
+        return null;
     }
 
     private static bool GetDispositionBool(JsonElement stream, string property)

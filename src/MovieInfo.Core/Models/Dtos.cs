@@ -141,7 +141,8 @@ public record JobProgressUpdate(
     DateTime TimestampUtc,
     DateTime? StartedAtUtc = null,
     DateTime? CompletedAtUtc = null,
-    VideoTranscodeRequest? TranscodeRequest = null);
+    VideoTranscodeRequest? TranscodeRequest = null,
+    string? OutputClipFileName = null);
 
 public record DashboardSummary(
     int TotalMovies,

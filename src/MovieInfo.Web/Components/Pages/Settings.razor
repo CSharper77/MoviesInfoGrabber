@@ -1,5 +1,6 @@
 @page "/settings"
 @inject ISettingsService SettingsService
+@inject ISubtitleTemplateService TemplateService
 @inject ITmdbClient TmdbClient
 @inject IEnumerable<ISubtitleProvider> SubtitleProviders
 @inject ILogger<Settings> Logger
@@ -468,10 +469,126 @@
     </div>
 </section>
 
-<!-- 5. Database Maintenance -->
+<!-- 5. Scene Cutter Studio Defaults -->
+<section class="panel">
+    <div class="panel-header">
+        <h2><Icon Name="scissors" Size="18" /> 5. Scene Cutter Studio Defaults</h2>
+    </div>
+
+    <div class="settings-grid">
+        <div class="form-field">
+            <label>Default Audio Track Language</label>
+            <select class="select"
+                    data-tooltip="Automatically pre-select this audio language when opening a movie in Scene Cutter Studio (falls back to the movie's default audio if unavailable)"
+                    @bind="_settings.SceneCutterDefaultAudioLanguageCode">
+                <option value="">Auto (Movie's Default Audio Track)</option>
+                @foreach (var lang in LanguageCodes.All)
+                {
+                    <option value="@lang.Iso1">@lang.Name (@lang.Iso1.ToUpperInvariant())</option>
+                }
+            </select>
+            <span class="form-hint">Applied automatically whenever you open or switch movies in Scene Cutter Studio.</span>
+        </div>
+
+        <div class="form-field">
+            <label>Default Burn-In Subtitle Language</label>
+            <select class="select"
+                    data-tooltip="Automatically pre-select this subtitle language for burn-in when opening a movie in Scene Cutter Studio (falls back to the movie's default text subtitle if unavailable)"
+                    @bind="_settings.SceneCutterDefaultSubtitleLanguageCode">
+                <option value="">Auto (Movie's Default Subtitle Track)</option>
+                <option value="none">None (Clean Cut — No Subtitle)</option>
+                @foreach (var lang in LanguageCodes.All)
+                {
+                    <option value="@lang.Iso1">@lang.Name (@lang.Iso1.ToUpperInvariant())</option>
+                }
+            </select>
+            <span class="form-hint">Choose which subtitle track is pre-selected for burn-in.</span>
+        </div>
+
+        <div class="form-field">
+            <label>Default Subtitle Style Template</label>
+            <select class="select"
+                    data-tooltip="Pre-select a built-in or custom saved subtitle style template whenever you open Scene Cutter Studio (Auto picks Cinema Classic for Latin or Arabic Cinema for Arabic)"
+                    value="@(_settings.SceneCutterDefaultSubtitleTemplateId?.ToString() ?? "")"
+                    @onchange="OnCutterTemplateChanged">
+                <option value="">Auto (Cinema Classic / Arabic Cinema)</option>
+                @foreach (var tpl in _subtitleTemplates)
+                {
+                    <option value="@tpl.Id">
+                        @tpl.Name (@tpl.FontFamily · @tpl.FontSize px)@(tpl.IsBuiltIn ? "" : " [Custom]")
+                    </option>
+                }
+            </select>
+            @{
+                var chosenTpl = _settings.SceneCutterDefaultSubtitleTemplateId is > 0
+                    ? _subtitleTemplates.FirstOrDefault(t => t.Id == _settings.SceneCutterDefaultSubtitleTemplateId.Value)
+                    : null;
+            }
+            @if (chosenTpl is not null)
+            {
+                <span class="form-hint">
+                    <strong>@chosenTpl.Name:</strong> @chosenTpl.Description
+                </span>
+            }
+            else
+            {
+                <span class="form-hint">Includes all built-in templates and any custom templates you save inside Scene Cutter Studio.</span>
+            }
+        </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns: 1fr auto; gap:0.65rem; align-items:end; margin-top:0.4rem;">
+        <div class="form-field" style="margin:0;">
+            <label>Default Output Directory for Cut Scenes</label>
+            <input class="input"
+                   placeholder="/clips or E:\MovieClips (leave blank to save alongside the movie)"
+                   data-tooltip="Folder where Scene Cutter saves exported clips by default. Leave blank to save each cut scene alongside its source movie file."
+                   @bind="_settings.SceneCutterOutputDirectory"
+                   @bind:event="oninput" />
+        </div>
+        <button type="button"
+                class="btn btn-secondary"
+                disabled="@(_testingCutterPath || string.IsNullOrWhiteSpace(_settings.SceneCutterOutputDirectory))"
+                data-tooltip="Verify that this output directory exists and is writable by MovieInfo"
+                @onclick="TestCutterOutputPathAsync">
+            <Icon Name="check-circle" Size="15" />
+            <span>@(_testingCutterPath ? "Testing..." : "Test Folder")</span>
+        </button>
+    </div>
+    <div class="form-hint" style="margin-top:0.35rem;">
+        @if (string.IsNullOrWhiteSpace(_settings.SceneCutterOutputDirectory))
+        {
+            <span>Currently empty — cut scenes will be saved <strong>alongside the source movie file</strong> by default.</span>
+        }
+        else
+        {
+            <span>Cut scenes will be saved into <code>@_settings.SceneCutterOutputDirectory</code> by default (and remain playable/downloadable in the Clips tab).</span>
+        }
+    </div>
+
+    @if (_cutterPathTestResult is not null)
+    {
+        <div class="alert @(_cutterPathTestResult.Exists && _cutterPathTestResult.CanRead && _cutterPathTestResult.CanWrite ? "alert-success" : "alert-warning")">
+            <strong>Output Directory Check:</strong> @_cutterPathTestResult.Message
+            (Exists: @(_cutterPathTestResult.Exists ? "Yes" : "No") · Read: @(_cutterPathTestResult.CanRead ? "OK" : "No") · Write: @(_cutterPathTestResult.CanWrite ? "OK" : "No"))
+        </div>
+    }
+
+    <div style="margin-top: 1rem; display:flex; justify-content:flex-end;">
+        <button class="btn btn-primary"
+                disabled="@_saving"
+                data-tooltip="Save all settings including Scene Cutter defaults immediately"
+                @onclick="SaveAllSettingsAsync">
+            <Icon Name="save" Size="15" />
+            <span>@(_saving ? "Saving..." : "Save All Settings")</span>
+        </button>
+    </div>
+</section>
+
+<!-- 6. Database Maintenance -->
 <section class="panel" style="border-color: rgba(239, 68, 68, 0.35);">
     <div class="panel-header">
-        <h2><Icon Name="database" Size="18" /> 5. Database Maintenance</h2>
+        <h2><Icon Name="database" Size="18" /> 6. Database Maintenance</h2>
     </div>
 
     <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;">
@@ -521,6 +638,7 @@
     private List<MediaLibraryPath> _libraryPaths = [];
     private List<SubtitleProviderConfig> _providers = [];
     private List<RequiredLanguage> _requiredLanguages = [];
+    private List<SubtitleStyleTemplate> _subtitleTemplates = [];
 
     private string _newPathLabel = "Movies";
     private string _newPathFolder = string.Empty;
@@ -528,11 +646,13 @@
     private string _selectedAddLanguageCode = string.Empty;
 
     private PathTestResult? _pathTestResult;
+    private PathTestResult? _cutterPathTestResult;
     private ProviderTestResult? _tmdbTestResult;
     private readonly Dictionary<string, ProviderTestResult> _providerTestResults = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _saving;
     private bool _testingPath;
+    private bool _testingCutterPath;
     private bool _addingPath;
     private bool _testingTmdb;
     private bool _checkingTools;
@@ -557,6 +677,7 @@
             _libraryPaths = await SettingsService.GetLibraryPathsAsync();
             _providers = await SettingsService.GetSubtitleProvidersAsync();
             _requiredLanguages = await SettingsService.GetRequiredLanguagesAsync();
+            _subtitleTemplates = await TemplateService.GetTemplatesAsync();
             Logger.LogInformation("[UI:Settings] Loaded {PathCount} library path(s), {ProviderCount} provider(s), {LangCount} language(s).",
                 _libraryPaths.Count, _providers.Count, _requiredLanguages.Count);
         }
@@ -619,6 +740,33 @@
         finally
         {
             _testingPath = false;
+        }
+    }
+
+    private void OnCutterTemplateChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var id) && id > 0)
+            _settings.SceneCutterDefaultSubtitleTemplateId = id;
+        else
+            _settings.SceneCutterDefaultSubtitleTemplateId = null;
+    }
+
+    private async Task TestCutterOutputPathAsync()
+    {
+        _testingCutterPath = true;
+        _cutterPathTestResult = null;
+        try
+        {
+            _cutterPathTestResult = await SettingsService.TestLibraryPathAsync(_settings.SceneCutterOutputDirectory, recursive: false);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] TestCutterOutputPathAsync failed for '{Path}'", _settings.SceneCutterOutputDirectory);
+            _cutterPathTestResult = new PathTestResult(false, false, false, 0, $"Error testing folder: {ex.Message}");
+        }
+        finally
+        {
+            _testingCutterPath = false;
         }
     }
 
