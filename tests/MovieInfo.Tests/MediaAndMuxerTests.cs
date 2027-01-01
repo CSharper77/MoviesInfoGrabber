@@ -213,6 +213,43 @@ public class MediaAndMuxerTests
     }
 
     [Fact]
+    public void MkvMergeMuxer_RemoveEmbeddedSubtitle_KeepsRemainingOrStripsAllWithoutExternalSubs()
+    {
+        // Case 1: Delete embedded #6 while keeping embedded #3 and #5
+        var keepSomeReq = new MkvMuxRequest(
+            MovieId: 1,
+            SourceMediaPath: "/movies/Movie.mkv",
+            CoverImagePath: null,
+            KeepEmbeddedSubtitleStreamIndices: [3, 5],
+            ExternalSubtitles: [],
+            DefaultSubtitleLanguageCode: "en",
+            KeepOriginalBackup: false,
+            DeleteLooseSrtAfterMux: false,
+            EmbeddedSubtitles:
+            [
+                new MkvMuxSubtitleInput(true, 3, null, "fr", "VFQ", IsDefault: true, IsForced: false),
+                new MkvMuxSubtitleInput(true, 5, null, "en", "English", IsDefault: false, IsForced: false)
+            ]);
+
+        var argsSome = MkvMergeMuxer.BuildArguments(keepSomeReq, "/movies/Movie.mkv.tmp", null);
+        Assert.Contains("--subtitle-tracks", argsSome);
+        Assert.Contains("3,5", argsSome);
+        Assert.DoesNotContain("--no-subtitles", argsSome);
+        Assert.DoesNotContain("--no-attachments", argsSome);
+
+        // Case 2: Delete the last remaining embedded subtitle track -> passes --no-subtitles
+        var removeLastReq = keepSomeReq with
+        {
+            KeepEmbeddedSubtitleStreamIndices = [],
+            EmbeddedSubtitles = []
+        };
+
+        var argsNone = MkvMergeMuxer.BuildArguments(removeLastReq, "/movies/Movie.mkv.tmp", null);
+        Assert.Contains("--no-subtitles", argsNone);
+        Assert.DoesNotContain("--subtitle-tracks", argsNone);
+    }
+
+    [Fact]
     public async Task OpenSubtitlesHasher_ComputesDeterministic16CharHexHash()
     {
         var buffer = new byte[200_000];
