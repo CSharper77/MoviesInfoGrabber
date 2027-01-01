@@ -195,3 +195,65 @@ public record VideoTranscodeResult(
     long OutputFileSizeBytes,
     string Message,
     string? BackupFilePath = null);
+
+public record TimedWord(
+    string Text,
+    double StartSeconds,
+    double EndSeconds,
+    bool Joined = false);
+
+public record SubtitleSegmentOptions(
+    int MaxCharsPerLine = 42,
+    int MaxLines = 2,
+    double MinDurationSeconds = 1.0,
+    double MaxDurationSeconds = 6.0,
+    double NaturalPauseSeconds = 0.45,
+    double HardPauseSeconds = 0.85,
+    double MinGapSeconds = 0.04,
+    double MaxCharsPerSecond = 21.0)
+{
+    public static SubtitleSegmentOptions Default { get; } = new();
+}
+
+public record SubtitleCue(
+    int Index,
+    double StartSeconds,
+    double EndSeconds,
+    string Text);
+
+public record AiTranscribeRequest(
+    int MovieId,
+    int AudioTrackIndex,
+    string AudioLanguageCode,
+    List<string>? AutoTranslateTargetLanguages = null,
+    bool UseBeamSearch = true);
+
+public record AiTranslateRequest(
+    int MovieId,
+    int SourceSubtitleTrackId,
+    string TargetLanguageCode);
+
+public record AiTranscribeResult(
+    bool Success,
+    MovieSubtitleTrack? CreatedTrack,
+    int CueCount,
+    string Message);
+
+public record AiTranslateResult(
+    bool Success,
+    MovieSubtitleTrack? CreatedTrack,
+    int CueCount,
+    string Message);
+
+public record TinyAsrLanguageOption(
+    string Iso1Code,
+    string ModelLanguageCode,
+    string DisplayName,
+    string PackName,
+    long ApproxSizeBytes,
+    bool IsCachedLocally);
+
+public record TinyAsrCachedModelInfo(
+    string FileName,
+    long SizeBytes,
+    DateTime LastModifiedUtc);

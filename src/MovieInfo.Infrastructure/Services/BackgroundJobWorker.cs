@@ -237,6 +237,74 @@ public class BackgroundJobWorker(
                 break;
             }
 
+            case BackgroundJobType.AiTranscribe when job.AiTranscribeRequest is not null:
+            {
+                var aiService = scope.ServiceProvider.GetRequiredService<ISubtitleAiService>();
+                var progress = new InlineProgress<(int Percent, string Message)>(p =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, p.Percent, p.Message));
+
+                var result = await aiService.TranscribeMovieAudioAsync(job.AiTranscribeRequest, progress, ct);
+                if (!result.Success || result.CreatedTrack is null)
+                {
+                    await ReportAsync(job, BackgroundJobStatus.Failed, 100, result.Message, ct);
+                    break;
+                }
+
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, result.Message, ct);
+
+                // Automatically enqueue any requested Gemini translations using the freshly transcribed track
+                var targets = job.AiTranscribeRequest.AutoTranslateTargetLanguages?
+                    .Where(l => !string.IsNullOrWhiteSpace(l))
+                    .Select(MovieInfo.Core.Utilities.LanguageCodes.NormalizeToIso1)
+                    .Where(l => l != "und")
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (targets is { Count: > 0 })
+                {
+                    var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<MovieInfoDbContext>>();
+                    await using var db = await dbFactory.CreateDbContextAsync(ct);
+                    var movieTitle = await db.Movies
+                        .AsNoTracking()
+                        .Where(m => m.Id == job.AiTranscribeRequest.MovieId)
+                        .Select(m => m.Title)
+                        .FirstOrDefaultAsync(ct) ?? $"Movie #{job.AiTranscribeRequest.MovieId}";
+
+                    foreach (var targetLang in targets)
+                    {
+                        var label = MovieInfo.Core.Utilities.LanguageCodes.FormatAiTrackLabel(targetLang);
+                        await jobQueue.EnqueueAsync(new BackgroundJobRequest(
+                            Guid.NewGuid(),
+                            BackgroundJobType.AiTranslate,
+                            $"AI Translate ({label}) — {movieTitle}",
+                            MovieId: job.AiTranscribeRequest.MovieId,
+                            SubtitleTrackId: result.CreatedTrack.Id,
+                            AiTranslateRequest: new AiTranslateRequest(
+                                job.AiTranscribeRequest.MovieId,
+                                result.CreatedTrack.Id,
+                                targetLang)), ct);
+                    }
+                }
+                break;
+            }
+
+            case BackgroundJobType.AiTranslate when job.AiTranslateRequest is not null:
+            {
+                var aiService = scope.ServiceProvider.GetRequiredService<ISubtitleAiService>();
+                var progress = new InlineProgress<(int Percent, string Message)>(p =>
+                    ReportNonBlocking(job, BackgroundJobStatus.Running, p.Percent, p.Message));
+
+                var result = await aiService.TranslateSubtitleTrackAsync(job.AiTranslateRequest, progress, ct);
+                if (!result.Success)
+                {
+                    await ReportAsync(job, BackgroundJobStatus.Failed, 100, result.Message, ct);
+                    break;
+                }
+
+                await ReportAsync(job, BackgroundJobStatus.Completed, 100, result.Message, ct);
+                break;
+            }
+
             default:
                 await ReportAsync(job, BackgroundJobStatus.Failed, 100, "Invalid job payload.", ct);
                 break;
@@ -263,7 +331,7 @@ public class BackgroundJobWorker(
             Math.Clamp(percent, 0, 100),
             DateTime.UtcNow);
 
-        if (!jobQueue.UpdateState(update))
+        if (!jobQueue.TryUpdateState(update, out var enriched))
             return;
 
         _ = Task.Run(async () =>
@@ -273,7 +341,7 @@ public class BackgroundJobWorker(
 
             try
             {
-                await notifier.NotifyAsync(update, CancellationToken.None);
+                await notifier.NotifyAsync(enriched, CancellationToken.None);
             }
             catch
             {
@@ -301,15 +369,15 @@ public class BackgroundJobWorker(
             DateTime.UtcNow,
             OutputClipFileName: outputClipFileName);
 
-        if (!jobQueue.UpdateState(update))
+        if (!jobQueue.TryUpdateState(update, out var enriched))
             return;
 
         if (status == BackgroundJobStatus.Failed)
-            logger.LogWarning("[Job:{JobType}] {Percent}% FAILED - {Message}", job.JobType, update.ProgressPercent, message);
+            logger.LogWarning("[Job:{JobType}] {Percent}% FAILED - {Message}", job.JobType, enriched.ProgressPercent, message);
         else
-            logger.LogInformation("[Job:{JobType}] {Percent}% ({Status}) - {Message}", job.JobType, update.ProgressPercent, status, message);
+            logger.LogInformation("[Job:{JobType}] {Percent}% ({Status}) - {Message}", job.JobType, enriched.ProgressPercent, status, message);
 
-        await notifier.NotifyAsync(update, ct);
+        await notifier.NotifyAsync(enriched, ct);
     }
 
     private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>

@@ -48,7 +48,10 @@ public class BackgroundJobQueue(
     public IAsyncEnumerable<BackgroundJobRequest> DequeueAllAsync(CancellationToken cancellationToken) =>
         _channel.Reader.ReadAllAsync(cancellationToken);
 
-    public bool UpdateState(JobProgressUpdate update)
+    public bool UpdateState(JobProgressUpdate update) =>
+        TryUpdateState(update, out _);
+
+    public bool TryUpdateState(JobProgressUpdate update, out JobProgressUpdate enriched)
     {
         lock (_stateLock)
         {
@@ -57,6 +60,7 @@ public class BackgroundJobQueue(
             // Never allow a late/out-of-order progress tick to overwrite a terminal job state
             if (existing is not null && IsTerminal(existing.Status))
             {
+                enriched = existing;
                 return false;
             }
 
@@ -70,13 +74,15 @@ public class BackgroundJobQueue(
                 completedAt = update.TimestampUtc;
             }
 
-            _recentJobs[update.JobId] = update with
+            enriched = update with
             {
                 StartedAtUtc = startedAt,
                 CompletedAtUtc = completedAt,
                 TranscodeRequest = existing?.TranscodeRequest ?? update.TranscodeRequest,
                 OutputClipFileName = update.OutputClipFileName ?? existing?.OutputClipFileName
             };
+
+            _recentJobs[update.JobId] = enriched;
         }
 
         TrimOldJobs();

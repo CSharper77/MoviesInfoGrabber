@@ -17,6 +17,12 @@ public class AppSettings
     public bool TmdbEnabled { get; set; } = false;
     public string TmdbReadAccessToken { get; set; } = string.Empty;
 
+    // AI Subtitles (TinyASR Local Transcription & Gemini Translation)
+    public string GeminiApiKey { get; set; } = string.Empty;
+    public string GeminiModel { get; set; } = "gemini-3.5-flash";
+    public string GeminiFallbackModelsCsv { get; set; } = "gemini-3.5-flash-lite, gemini-3-flash-preview, gemini-2.5-flash, gemini-2.5-flash-lite";
+    public int TinyAsrThreads { get; set; } = 4;
+
     // Subtitle Preferences
     public string DefaultSubtitleLanguageCode { get; set; } = "en";
     public bool AutoConvertEncodingToUtf8 { get; set; } = true;

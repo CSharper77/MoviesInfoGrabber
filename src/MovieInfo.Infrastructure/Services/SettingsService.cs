@@ -39,6 +39,10 @@ public class SettingsService(
             settings.SceneCutterDefaultSubtitleLanguageCode = NormalizeOptionalLanguageCode(settings.SceneCutterDefaultSubtitleLanguageCode, allowNone: true);
             settings.SceneCutterDefaultSubtitleTemplateId = settings.SceneCutterDefaultSubtitleTemplateId is > 0 ? settings.SceneCutterDefaultSubtitleTemplateId : null;
             settings.SceneCutterOutputDirectory = (settings.SceneCutterOutputDirectory ?? string.Empty).Trim();
+            settings.GeminiApiKey = (settings.GeminiApiKey ?? string.Empty).Trim();
+            settings.GeminiModel = string.IsNullOrWhiteSpace(settings.GeminiModel) ? "gemini-3.5-flash" : settings.GeminiModel.Trim();
+            settings.GeminiFallbackModelsCsv = (settings.GeminiFallbackModelsCsv ?? string.Empty).Trim();
+            settings.TinyAsrThreads = Math.Clamp(settings.TinyAsrThreads, 1, 16);
             db.AppSettings.Add(settings);
         }
         else
@@ -50,6 +54,10 @@ public class SettingsService(
             existing.ScannerMaxParallelism = Math.Clamp(settings.ScannerMaxParallelism, 1, 16);
             existing.TmdbEnabled = settings.TmdbEnabled;
             existing.TmdbReadAccessToken = settings.TmdbReadAccessToken.Trim();
+            existing.GeminiApiKey = (settings.GeminiApiKey ?? string.Empty).Trim();
+            existing.GeminiModel = string.IsNullOrWhiteSpace(settings.GeminiModel) ? "gemini-3.5-flash" : settings.GeminiModel.Trim();
+            existing.GeminiFallbackModelsCsv = (settings.GeminiFallbackModelsCsv ?? string.Empty).Trim();
+            existing.TinyAsrThreads = Math.Clamp(settings.TinyAsrThreads, 1, 16);
             existing.DefaultSubtitleLanguageCode = LanguageCodes.NormalizeToIso1(settings.DefaultSubtitleLanguageCode);
             existing.AutoConvertEncodingToUtf8 = settings.AutoConvertEncodingToUtf8;
             existing.PreviewHardwareAcceleration = settings.PreviewHardwareAcceleration;

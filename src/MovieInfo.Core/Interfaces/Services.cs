@@ -251,6 +251,28 @@ public interface ISceneCutterService
     string? ResolveCustomFontFilePath(string fileName);
 }
 
+public interface ISubtitleAiService
+{
+    Task<AiTranscribeResult> TranscribeMovieAudioAsync(
+        AiTranscribeRequest request,
+        IProgress<(int Percent, string Message)>? progress = null,
+        CancellationToken cancellationToken = default);
+
+    Task<AiTranslateResult> TranslateSubtitleTrackAsync(
+        AiTranslateRequest request,
+        IProgress<(int Percent, string Message)>? progress = null,
+        CancellationToken cancellationToken = default);
+
+    Task<ProviderTestResult> TestGeminiConnectionAsync(
+        string apiKey,
+        string model,
+        CancellationToken cancellationToken = default);
+
+    IReadOnlyList<TinyAsrLanguageOption> GetSupportedTranscriptionLanguages();
+    IReadOnlyList<TinyAsrCachedModelInfo> GetCachedModels();
+    bool DeleteCachedModel(string fileName);
+}
+
 public record BackgroundJobRequest(
     Guid JobId,
     BackgroundJobType JobType,
@@ -262,7 +284,9 @@ public record BackgroundJobRequest(
     List<string>? IncrementalAddedFiles = null,
     List<int>? IncrementalDeletedMovieIds = null,
     VideoTranscodeRequest? TranscodeRequest = null,
-    SceneCutRequest? SceneCutRequest = null);
+    SceneCutRequest? SceneCutRequest = null,
+    AiTranscribeRequest? AiTranscribeRequest = null,
+    AiTranslateRequest? AiTranslateRequest = null);
 
 public interface IJobProgressNotifier
 {

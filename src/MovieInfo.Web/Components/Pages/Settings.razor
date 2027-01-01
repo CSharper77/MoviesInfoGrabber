@@ -1,6 +1,7 @@
 @page "/settings"
 @inject ISettingsService SettingsService
 @inject ISubtitleTemplateService TemplateService
+@inject ISubtitleAiService SubtitleAiService
 @inject ITmdbClient TmdbClient
 @inject IEnumerable<ISubtitleProvider> SubtitleProviders
 @inject ILogger<Settings> Logger
@@ -307,10 +308,166 @@
     }
 </section>
 
-<!-- 3. Required Subtitle Languages -->
+<!-- 3. AI Subtitles (TinyASR Local Transcription & Gemini Translation) -->
 <section class="panel">
     <div class="panel-header">
-        <h2><Icon Name="languages" Size="18" /> 3. Required Subtitle Languages &amp; Encoding</h2>
+        <h2><Icon Name="sparkles" Size="18" /> 3. AI Subtitles (TinyASR Transcription &amp; Gemini Translation)</h2>
+        <span class="tag tag-ai">Local ASR + Gemini Flash</span>
+    </div>
+
+    <!-- Google Gemini API Key Card -->
+    <div class="provider-card">
+        <div class="provider-header">
+            <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+                <strong>Google Gemini API (AI Subtitle Translation)</strong>
+                <span class="tag @(!string.IsNullOrWhiteSpace(_settings.GeminiApiKey) ? "tag-ok" : "tag-neutral")">
+                    @(!string.IsNullOrWhiteSpace(_settings.GeminiApiKey) ? "API Key Saved" : "Not Configured")
+                </span>
+            </div>
+            <button type="button"
+                    class="btn btn-secondary btn-sm"
+                    disabled="@_testingGemini"
+                    data-tooltip="Verify your Gemini API key and check that the configured Gemini model is accessible"
+                    @onclick="TestGeminiAsync">
+                <Icon Name="plug" Size="13" />
+                <span>@(_testingGemini ? "Testing..." : "Test Gemini Connection")</span>
+            </button>
+        </div>
+
+        <div class="settings-grid">
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Gemini API Key</label>
+                <div style="display:flex; gap:0.45rem;">
+                    <input class="input"
+                           style="flex:1;"
+                           type="@(_showGeminiApiKey ? "text" : "password")"
+                           placeholder="AIzaSy..."
+                           @bind="_settings.GeminiApiKey"
+                           @bind:event="oninput" />
+                    <button type="button"
+                            class="btn btn-secondary btn-sm"
+                            data-tooltip="@(_showGeminiApiKey ? "Hide API key" : "Reveal API key")"
+                            @onclick="() => _showGeminiApiKey = !_showGeminiApiKey">
+                        <Icon Name="@(_showGeminiApiKey ? "eye-off" : "eye")" Size="14" />
+                    </button>
+                </div>
+                <span class="form-hint">Create a key in Google AI Studio. Used to translate movie subtitles into any language (named <code>AR-AI</code>, <code>EN-AI</code>, etc.).</span>
+            </div>
+
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Primary Gemini Translation Model</label>
+                <input class="input"
+                       placeholder="gemini-3.5-flash"
+                       @bind="_settings.GeminiModel"
+                       @bind:event="oninput" />
+                <span class="form-hint">Default: <code>gemini-3.5-flash</code>. Uses minimal thinking + parallel batching for fast cinema translation.</span>
+            </div>
+
+            <div class="form-field" style="margin-bottom:0; grid-column: 1 / -1;">
+                <label>Fallback Models on Rate Limit (comma-separated, tried in order)</label>
+                <input class="input"
+                       placeholder="gemini-3.5-flash-lite, gemini-3-flash-preview, gemini-2.5-flash, gemini-2.5-flash-lite"
+                       @bind="_settings.GeminiFallbackModelsCsv"
+                       @bind:event="oninput" />
+                <span class="form-hint">If a model hits HTTP 429 quota/rate limits (e.g. Free Tier daily limit), MovieInfo automatically switches to the next model and also auto-discovers any other available Gemini Flash models from your API key.</span>
+            </div>
+        </div>
+
+        @if (_geminiTestResult is not null)
+        {
+            <div class="alert @(_geminiTestResult.Success ? "alert-success" : "alert-danger")" style="margin-top:0.75rem; margin-bottom:0;">
+                @_geminiTestResult.Message
+            </div>
+        }
+    </div>
+
+    <!-- TinyASR Local Transcription Card -->
+    <div class="provider-card" style="margin-bottom:0;">
+        <div class="provider-header">
+            <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+                <strong>TinyASR Local Speech-to-Text Engine (Offline, Pure C#)</strong>
+                <span class="tag tag-ok">Ready · 37+ Languages</span>
+            </div>
+            <span style="font-size:0.78rem; color:var(--text-muted);">Models auto-download on first use (~31–39 MB/pack)</span>
+        </div>
+
+        <div class="settings-grid" style="margin-bottom:0.85rem;">
+            <div class="form-field" style="margin-bottom:0;">
+                <label>TinyASR CPU Worker Threads (1–16)</label>
+                <input class="input"
+                       type="number"
+                       min="1"
+                       max="16"
+                       @bind="_settings.TinyAsrThreads"
+                       @bind:event="oninput" />
+                <span class="form-hint">Recommended: 4 threads (~25–35x faster than real time on modern CPUs, zero GPU required).</span>
+            </div>
+
+            <div class="form-field" style="margin-bottom:0;">
+                <label>Smart Cinema Segmentation Defaults</label>
+                <div class="ai-spec-strip">
+                    <span class="tag tag-info">42 chars/line</span>
+                    <span class="tag tag-info">Max 2 lines</span>
+                    <span class="tag tag-ok">1.0–6.0s duration</span>
+                    <span class="tag tag-ai">Punctuation &amp; Pauses</span>
+                </div>
+                <span class="form-hint">Word-timestamp-driven segmentation produces theatrical-quality cues for both TinyASR and Gemini output.</span>
+            </div>
+        </div>
+
+        <div style="padding-top:0.75rem; border-top:1px solid var(--border-subtle);">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.45rem;">
+                <strong style="font-size:0.84rem; color:var(--text-secondary);">Cached Local TinyASR Models (@_cachedTinyAsrModels.Count)</strong>
+                @if (_cachedTinyAsrModels.Count > 0)
+                {
+                    <span style="font-size:0.76rem; color:var(--text-muted);">
+                        Total: @FormatHelper.FormatFileSize(_cachedTinyAsrModels.Sum(m => m.SizeBytes))
+                    </span>
+                }
+            </div>
+
+            @if (_cachedTinyAsrModels.Count == 0)
+            {
+                <div class="form-hint">No model packs downloaded yet. When you transcribe a movie audio track, the required language pack and Silero VAD (~33 MB total) are downloaded automatically and cached here.</div>
+            }
+            else
+            {
+                <div style="display:flex; flex-wrap:wrap; gap:0.45rem;">
+                    @foreach (var model in _cachedTinyAsrModels)
+                    {
+                        <div class="ai-model-chip">
+                            <Icon Name="cpu" Size="13" />
+                            <span><code>@model.FileName</code></span>
+                            <span style="color:var(--text-muted);">(@FormatHelper.FormatFileSize(model.SizeBytes))</span>
+                            <button type="button"
+                                    class="btn btn-danger btn-sm"
+                                    style="padding:0.1rem 0.3rem;"
+                                    data-tooltip="Delete this cached model file from disk (it will re-download automatically if needed again)"
+                                    @onclick="() => DeleteCachedTinyAsrModel(model.FileName)">
+                                <Icon Name="trash" Size="11" />
+                            </button>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+    </div>
+
+    <div style="margin-top: 1rem; display:flex; justify-content:flex-end;">
+        <button class="btn btn-primary"
+                disabled="@_saving"
+                data-tooltip="Save Gemini API key, model, and TinyASR settings immediately"
+                @onclick="SaveAllSettingsAsync">
+            <Icon Name="save" Size="15" />
+            <span>@(_saving ? "Saving..." : "Save AI & All Settings")</span>
+        </button>
+    </div>
+</section>
+
+<!-- 4. Required Subtitle Languages -->
+<section class="panel">
+    <div class="panel-header">
+        <h2><Icon Name="languages" Size="18" /> 4. Required Subtitle Languages &amp; Encoding</h2>
     </div>
 
     <div class="lang-chips">
@@ -371,10 +528,10 @@
     </div>
 </section>
 
-<!-- 4. Preview, Sync & MKV Build Preferences -->
+<!-- 5. Preview, Sync & MKV Build Preferences -->
 <section class="panel">
     <div class="panel-header">
-        <h2><Icon Name="wrench" Size="18" /> 4. Preview, Sync &amp; MKV Build Preferences</h2>
+        <h2><Icon Name="wrench" Size="18" /> 5. Preview, Sync &amp; MKV Build Preferences</h2>
     </div>
 
     <div class="settings-grid">
@@ -469,10 +626,10 @@
     </div>
 </section>
 
-<!-- 5. Scene Cutter Studio Defaults -->
+<!-- 6. Scene Cutter Studio Defaults -->
 <section class="panel">
     <div class="panel-header">
-        <h2><Icon Name="scissors" Size="18" /> 5. Scene Cutter Studio Defaults</h2>
+        <h2><Icon Name="scissors" Size="18" /> 6. Scene Cutter Studio Defaults</h2>
     </div>
 
     <div class="settings-grid">
@@ -585,10 +742,10 @@
     </div>
 </section>
 
-<!-- 6. Database Maintenance -->
+<!-- 7. Database Maintenance -->
 <section class="panel" style="border-color: rgba(239, 68, 68, 0.35);">
     <div class="panel-header">
-        <h2><Icon Name="database" Size="18" /> 6. Database Maintenance</h2>
+        <h2><Icon Name="database" Size="18" /> 7. Database Maintenance</h2>
     </div>
 
     <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;">
@@ -648,13 +805,17 @@
     private PathTestResult? _pathTestResult;
     private PathTestResult? _cutterPathTestResult;
     private ProviderTestResult? _tmdbTestResult;
+    private ProviderTestResult? _geminiTestResult;
     private readonly Dictionary<string, ProviderTestResult> _providerTestResults = new(StringComparer.OrdinalIgnoreCase);
+    private List<TinyAsrCachedModelInfo> _cachedTinyAsrModels = [];
 
     private bool _saving;
     private bool _testingPath;
     private bool _testingCutterPath;
     private bool _addingPath;
     private bool _testingTmdb;
+    private bool _testingGemini;
+    private bool _showGeminiApiKey;
     private bool _checkingTools;
     private bool _confirmResetDb;
     private bool _resettingDb;
@@ -678,6 +839,7 @@
             _providers = await SettingsService.GetSubtitleProvidersAsync();
             _requiredLanguages = await SettingsService.GetRequiredLanguagesAsync();
             _subtitleTemplates = await TemplateService.GetTemplatesAsync();
+            _cachedTinyAsrModels = SubtitleAiService.GetCachedModels().ToList();
             Logger.LogInformation("[UI:Settings] Loaded {PathCount} library path(s), {ProviderCount} provider(s), {LangCount} language(s).",
                 _libraryPaths.Count, _providers.Count, _requiredLanguages.Count);
         }
@@ -879,6 +1041,38 @@
         finally
         {
             _testingTmdb = false;
+        }
+    }
+
+    private async Task TestGeminiAsync()
+    {
+        _testingGemini = true;
+        _geminiTestResult = null;
+        Logger.LogInformation("[UI:Settings] Testing Google Gemini API connection (model='{Model}')...", _settings.GeminiModel);
+        try
+        {
+            _geminiTestResult = await SubtitleAiService.TestGeminiConnectionAsync(_settings.GeminiApiKey, _settings.GeminiModel);
+            Logger.LogInformation("[UI:Settings] Gemini test result: Success={Success} Message='{Msg}'",
+                _geminiTestResult.Success, _geminiTestResult.Message);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "[UI:Settings] Gemini test threw exception");
+            _geminiTestResult = new ProviderTestResult(false, $"Error: {ex.Message}");
+        }
+        finally
+        {
+            _testingGemini = false;
+        }
+    }
+
+    private void DeleteCachedTinyAsrModel(string fileName)
+    {
+        if (SubtitleAiService.DeleteCachedModel(fileName))
+        {
+            _cachedTinyAsrModels = SubtitleAiService.GetCachedModels().ToList();
+            _globalBanner = $"Deleted cached TinyASR model '{fileName}'.";
+            _globalBannerError = false;
         }
     }
 

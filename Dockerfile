@@ -62,7 +62,7 @@ RUN python3 -m venv /opt/ffsubsync \
     && ln -sf /opt/ffsubsync/bin/ffsubsync /usr/local/bin/ffsubsync
 
 # Create default data and media directories
-RUN mkdir -p /data/posters /data/clips /data/fonts /movies
+RUN mkdir -p /data/posters /data/clips /data/fonts /data/models/tinyasr /movies
 
 ENV ASPNETCORE_URLS=http://+:8080 \
     DOTNET_EnableDiagnostics=0 \

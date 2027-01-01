@@ -619,17 +619,24 @@ public class LibraryScannerService(
                 continue;
 
             var lang = LanguageCodes.DetectLanguageFromSubtitleFileName(srtPath, movieBaseName);
+            var fileName = Path.GetFileName(srtPath);
+            var isAiNamed = System.Text.RegularExpressions.Regex.IsMatch(
+                fileName,
+                @"\.[A-Za-z]{2,3}-AI(?:\.\d+)?\.srt$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
             movie.SubtitleTracks.Add(new MovieSubtitleTrack
             {
                 MovieId = movie.Id,
-                SourceType = SubtitleSourceType.ExternalLocal,
+                SourceType = isAiNamed ? SubtitleSourceType.AiTranslated : SubtitleSourceType.ExternalLocal,
                 ExternalFilePath = srtPath,
                 Codec = "subrip",
                 LanguageCode = lang,
                 LanguageName = LanguageCodes.GetDisplayName(lang),
-                Title = Path.GetFileName(srtPath),
+                Title = isAiNamed && lang != "und" ? LanguageCodes.FormatAiTrackLabel(lang) : fileName,
+                ProviderName = isAiNamed ? "AI Subtitle" : null,
                 IncludeInMux = true,
-                SyncState = SubtitleSyncState.Unknown
+                SyncState = isAiNamed ? SubtitleSyncState.Synced : SubtitleSyncState.Unknown
             });
         }
     }

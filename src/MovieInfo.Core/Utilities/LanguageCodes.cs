@@ -88,6 +88,12 @@ public static class LanguageCodes
         return Lookup.TryGetValue(iso1, out var def) ? def.Name : (iso1 == "und" ? "Unknown" : iso1.ToUpperInvariant());
     }
 
+    public static string FormatAiTrackLabel(string? code)
+    {
+        var iso1 = NormalizeToIso1(code);
+        return $"{iso1.ToUpperInvariant()}-AI";
+    }
+
     public static string DetectLanguageFromSubtitleFileName(string subtitleFilePath, string? movieFileNameWithoutExt = null)
     {
         var nameWithoutExt = Path.GetFileNameWithoutExtension(subtitleFilePath);
@@ -107,6 +113,7 @@ public static class LanguageCodes
         var ignoreTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "sdh", "cc", "hi", "forced", "default", "synced", "fixed", "sub", "subs", "subtitle", "subtitles",
+            "ai", "tinyasr", "gemini",
             "1080p", "2160p", "720p", "480p", "web", "webrip", "bluray", "bdrip", "x264", "x265", "hevc", "aac"
         };
 

@@ -23,6 +23,10 @@ public class DatabaseInitializer(
         await EnsureColumnExistsAsync(db, "AppSettings", "SceneCutterDefaultSubtitleLanguageCode", "TEXT NOT NULL DEFAULT ''", cancellationToken);
         await EnsureColumnExistsAsync(db, "AppSettings", "SceneCutterDefaultSubtitleTemplateId", "INTEGER NULL", cancellationToken);
         await EnsureColumnExistsAsync(db, "AppSettings", "SceneCutterOutputDirectory", "TEXT NOT NULL DEFAULT ''", cancellationToken);
+        await EnsureColumnExistsAsync(db, "AppSettings", "GeminiApiKey", "TEXT NOT NULL DEFAULT ''", cancellationToken);
+        await EnsureColumnExistsAsync(db, "AppSettings", "GeminiModel", "TEXT NOT NULL DEFAULT 'gemini-3.5-flash'", cancellationToken);
+        await EnsureColumnExistsAsync(db, "AppSettings", "GeminiFallbackModelsCsv", "TEXT NOT NULL DEFAULT 'gemini-3.5-flash-lite, gemini-3-flash-preview, gemini-2.5-flash, gemini-2.5-flash-lite'", cancellationToken);
+        await EnsureColumnExistsAsync(db, "AppSettings", "TinyAsrThreads", "INTEGER NOT NULL DEFAULT 4", cancellationToken);
 
         // Ensure SubtitleStyleTemplates table exists for existing SQLite databases created before Scene Cutter
         await db.Database.ExecuteSqlRawAsync("""
@@ -76,6 +80,10 @@ public class DatabaseInitializer(
                 ScannerMaxParallelism = 4,
                 TmdbEnabled = false,
                 TmdbReadAccessToken = string.Empty,
+                GeminiApiKey = string.Empty,
+                GeminiModel = "gemini-3.5-flash",
+                GeminiFallbackModelsCsv = "gemini-3.5-flash-lite, gemini-3-flash-preview, gemini-2.5-flash, gemini-2.5-flash-lite",
+                TinyAsrThreads = 4,
                 DefaultSubtitleLanguageCode = "en",
                 AutoConvertEncodingToUtf8 = true,
                 PreviewHardwareAcceleration = PreviewHardwareAccel.Auto,

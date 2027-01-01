@@ -3,6 +3,7 @@
 @inject MovieQueryService MovieQueries
 @inject ISettingsService SettingsService
 @inject ISubtitleWorkflowService SubtitleWorkflow
+@inject ISubtitleAiService SubtitleAiService
 @inject ITmdbClient TmdbClient
 @inject IBackgroundJobQueue JobQueue
 @inject IJobProgressNotifier ProgressNotifier
@@ -261,13 +262,22 @@ else
             <div class="panel" style="margin-bottom:0;">
                 <div class="panel-header" style="margin-bottom:0.65rem;">
                     <h2><Icon Name="captions" Size="18" /> Required Subtitle Coverage</h2>
-                    <button class="btn btn-primary btn-sm"
-                            disabled="@(_busy || missingLangs.Count == 0)"
-                            data-tooltip="Automatically search enabled providers and download the best match for each missing required language"
-                            @onclick="FetchMissingSubtitlesAsync">
-                        <Icon Name="download" Size="14" />
-                        <span>Fetch Missing (@missingLangs.Count)</span>
-                    </button>
+                    <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+                        <button class="btn btn-ai btn-sm"
+                                disabled="@(_movie.AudioTracks.Count == 0)"
+                                data-tooltip="Transcribe a movie audio track locally with TinyASR AI and optionally translate it with Gemini Flash"
+                                @onclick="() => OpenAiTranscribeModal(null)">
+                            <Icon Name="sparkles" Size="14" />
+                            <span>AI Transcribe Audio</span>
+                        </button>
+                        <button class="btn btn-primary btn-sm"
+                                disabled="@(_busy || missingLangs.Count == 0)"
+                                data-tooltip="Automatically search enabled providers and download the best match for each missing required language"
+                                @onclick="FetchMissingSubtitlesAsync">
+                            <Icon Name="download" Size="14" />
+                            <span>Fetch Missing (@missingLangs.Count)</span>
+                        </button>
+                    </div>
                 </div>
 
                 <div style="display:flex; flex-wrap:wrap; gap:0.55rem; align-items:center;">
@@ -346,11 +356,13 @@ else
             {
                 <table class="data-table">
                     <thead>
-                        <tr><th>#</th><th>Language</th><th>Codec</th><th>Channels</th><th>Flags</th></tr>
+                        <tr><th>#</th><th>Language</th><th>Codec</th><th>Channels</th><th>Flags</th><th style="text-align:right;">AI</th></tr>
                     </thead>
                     <tbody>
-                        @foreach (var a in _movie.AudioTracks)
+                        @for (var ai = 0; ai < _movie.AudioTracks.Count; ai++)
                         {
+                            var audioIdx = ai;
+                            var a = _movie.AudioTracks[ai];
                             <tr>
                                 <td>@a.StreamIndex</td>
                                 <td><span class="tag tag-neutral">@a.LanguageCode.ToUpperInvariant()</span> @a.LanguageName</td>
@@ -362,6 +374,15 @@ else
                                         <span class="tag tag-info">Default</span>
                                     }
                                 </td>
+                                <td style="text-align:right; white-space:nowrap;">
+                                    <button type="button"
+                                            class="btn btn-ai-subtle btn-sm"
+                                            data-tooltip="Transcribe this audio track into cinema-quality subtitles using TinyASR AI"
+                                            @onclick="() => OpenAiTranscribeModal(audioIdx)">
+                                        <Icon Name="mic" Size="13" />
+                                        <span>Transcribe</span>
+                                    </button>
+                                </td>
                             </tr>
                         }
                     </tbody>
@@ -370,44 +391,97 @@ else
         </section>
     </div>
 
-    <!-- 2. Existing Subtitles (Embedded + Companion .srt) -->
+    <!-- 2. Existing Subtitles (Embedded + Companion .srt + AI Generated) -->
     <section class="panel">
         <div class="panel-header">
             <h2><Icon Name="captions" Size="18" /> Subtitle Tracks (@_movie.SubtitleTracks.Count)</h2>
-            <span class="subtitle-muted">Embedded streams and companion <code>.srt</code> files in movie folder or <code>Subs/</code></span>
+            <div style="display:flex; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+                <span class="subtitle-muted">Embedded streams, companion <code>.srt</code>, and AI-generated tracks</span>
+                <button type="button"
+                        class="btn btn-ai btn-sm"
+                        disabled="@(_movie.AudioTracks.Count == 0)"
+                        data-tooltip="Generate subtitles directly from a movie audio track with TinyASR and optionally translate with Gemini Flash"
+                        @onclick="() => OpenAiTranscribeModal(null)">
+                    <Icon Name="sparkles" Size="13" />
+                    <span>AI Transcribe</span>
+                </button>
+            </div>
         </div>
 
-        @if (_subtitleProgressJob is not null && _showSubtitleProgress)
+        @if (_movieSubtitleJobs.Count > 0)
         {
-            <div class="subtitle-inline-progress">
-                <span class="tag @GetJobBadgeClass(_subtitleProgressJob.Status)">@_subtitleProgressJob.Status</span>
-                <span class="job-banner-title">@_subtitleProgressJob.Title</span>
-                <span class="job-banner-msg">@_subtitleProgressJob.Message</span>
-                <div class="progress-track">
-                    <div class="progress-fill @(_subtitleProgressJob.Status == BackgroundJobStatus.Failed ? "failed" : "")"
-                         style="width: @(_subtitleProgressJob.ProgressPercent)%"></div>
-                </div>
-                <span style="font-size: 0.8rem; color: var(--text-secondary); min-width: 36px; text-align: right;">
-                    @_subtitleProgressJob.ProgressPercent%
-                </span>
-                @if (_subtitleProgressJob.JobId != Guid.Empty)
+            <div class="ai-progress-stack">
+                @foreach (var job in _movieSubtitleJobs)
                 {
-                    <a href="/jobs"
-                       class="btn btn-secondary btn-sm"
-                       data-tooltip="Open the Jobs Queue to view or cancel this task">
-                        <Icon Name="layers" Size="13" />
-                        <span>Queue</span>
-                    </a>
-                }
-                @if (_subtitleProgressJob.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
-                {
-                    <button type="button"
-                            class="btn btn-secondary btn-sm"
-                            data-tooltip="Hide this progress bar"
-                            @onclick="() => _showSubtitleProgress = false">
-                        <Icon Name="x" Size="13" />
-                        <span>Dismiss</span>
-                    </button>
+                    var isRunning = job.Status == BackgroundJobStatus.Running;
+                    var isQueued = job.Status == BackgroundJobStatus.Queued;
+                    var isFailed = job.Status == BackgroundJobStatus.Failed;
+                    var isCompleted = job.Status == BackgroundJobStatus.Completed;
+                    var isTranslate = job.JobType == BackgroundJobType.AiTranslate;
+                    var cardClass = isRunning ? "running" : isFailed ? "failed" : isCompleted ? "completed" : "";
+                    var fillClass = isFailed ? "failed" : isCompleted ? "completed" : isTranslate ? "translate" : "";
+
+                    <div class="ai-progress-card @cardClass">
+                        <div class="ai-progress-top">
+                            <div class="ai-progress-title-group">
+                                <span class="tag @GetJobTypeBadgeClass(job.JobType)">
+                                    <Icon Name="@GetJobTypeIcon(job.JobType)" Size="12" />
+                                    <span>@FormatSubtitleJobType(job.JobType)</span>
+                                </span>
+                                <span class="tag @GetJobBadgeClass(job.Status)">@job.Status</span>
+                                <span class="job-banner-title">@job.Title</span>
+                            </div>
+
+                            <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
+                                @if (job.StartedAtUtc is not null)
+                                {
+                                    <span class="tag tag-neutral" style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;"
+                                          data-tooltip="Elapsed time for this task">
+                                        <Icon Name="clock" Size="12" />
+                                        <span>@FormatJobElapsed(job)</span>
+                                    </span>
+                                }
+                                @if ((isRunning || isQueued) && job.JobId != Guid.Empty)
+                                {
+                                    <button type="button"
+                                            class="btn btn-danger btn-sm"
+                                            data-tooltip="Cancel this task"
+                                            @onclick="() => CancelSubtitleJob(job.JobId)">
+                                        <Icon Name="stop" Size="12" />
+                                        <span>Cancel</span>
+                                    </button>
+                                }
+                                @if (job.JobId != Guid.Empty)
+                                {
+                                    <a href="/jobs"
+                                       class="btn btn-secondary btn-sm"
+                                       data-tooltip="Open the Jobs Queue to view all running and queued tasks">
+                                        <Icon Name="layers" Size="12" />
+                                        <span>Queue</span>
+                                    </a>
+                                }
+                                @if (job.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
+                                {
+                                    <button type="button"
+                                            class="btn btn-secondary btn-sm"
+                                            data-tooltip="Dismiss this progress notification"
+                                            @onclick="() => DismissSubtitleJob(job.JobId)">
+                                        <Icon Name="x" Size="12" />
+                                        <span>Dismiss</span>
+                                    </button>
+                                }
+                            </div>
+                        </div>
+
+                        <div class="ai-progress-bar-row">
+                            <div class="ai-progress-track">
+                                <div class="ai-progress-fill @fillClass" style="width: @(job.ProgressPercent)%"></div>
+                            </div>
+                            <span class="ai-progress-pct">@job.ProgressPercent%</span>
+                        </div>
+
+                        <div class="ai-progress-msg">@job.Message</div>
+                    </div>
                 }
             </div>
         }
@@ -451,6 +525,14 @@ else
                                     {
                                         <span class="tag tag-info">Embedded #@sub.StreamIndex</span>
                                     }
+                                    else if (sub.SourceType == SubtitleSourceType.AiTranscribed)
+                                    {
+                                        <span class="tag tag-ai">AI Transcribed</span>
+                                    }
+                                    else if (sub.SourceType == SubtitleSourceType.AiTranslated)
+                                    {
+                                        <span class="tag tag-ai-translate">AI Translated</span>
+                                    }
                                     else if (sub.SourceType == SubtitleSourceType.Downloaded)
                                     {
                                         <span class="tag tag-ok">Downloaded</span>
@@ -476,10 +558,16 @@ else
                                     </select>
                                 </td>
                                 <td>
-                                    <div style="font-weight:500;">
-                                        @(sub.SourceType == SubtitleSourceType.Embedded
-                                            ? (sub.Title ?? sub.Codec)
-                                            : Path.GetFileName(sub.ExternalFilePath ?? sub.Title ?? "subtitle.srt"))
+                                    <div style="font-weight:500; display:flex; align-items:center; gap:0.4rem; flex-wrap:wrap;">
+                                        @if (sub.SourceType is SubtitleSourceType.AiTranscribed or SubtitleSourceType.AiTranslated && !string.IsNullOrWhiteSpace(sub.Title))
+                                        {
+                                            <span class="tag tag-ai" style="font-size:0.72rem; padding:0.06rem 0.4rem;">@sub.Title</span>
+                                        }
+                                        <span>
+                                            @(sub.SourceType == SubtitleSourceType.Embedded
+                                                ? (sub.Title ?? sub.Codec)
+                                                : Path.GetFileName(sub.ExternalFilePath ?? sub.Title ?? "subtitle.srt"))
+                                        </span>
                                     </div>
                                     <div style="font-size:0.74rem; color:var(--text-muted);">
                                         @if (!string.IsNullOrWhiteSpace(sub.ProviderName))
@@ -506,11 +594,21 @@ else
                                     }
                                 </td>
                                 <td style="text-align:right; white-space:nowrap;">
+                                    @{
+                                        var isImageSubtitle = IsImageSubtitleCodec(sub.Codec);
+                                    }
                                     <button class="btn @(isSelected ? "btn-primary" : "btn-secondary") btn-sm"
                                             data-tooltip="Load this subtitle track into the preview player below to check timing and text"
                                             @onclick="() => SelectSubtitleForPreviewAsync(sub)">
                                         <Icon Name="eye" Size="13" />
                                         <span>Preview</span>
+                                    </button>
+                                    <button class="btn btn-ai-subtle btn-sm"
+                                            disabled="@isImageSubtitle"
+                                            data-tooltip="@(isImageSubtitle ? "Image-based bitmap subtitles (PGS/VobSub) cannot be translated directly — transcribe the movie audio with TinyASR first" : "Translate this subtitle track into any language using Gemini 3.5 Flash (saved with XX-AI naming)")"
+                                            @onclick="() => OpenAiTranslateModal(sub)">
+                                        <Icon Name="globe" Size="13" />
+                                        <span>Translate</span>
                                     </button>
                                     @if (sub.SourceType != SubtitleSourceType.Embedded)
                                     {
@@ -821,6 +919,312 @@ else
     </div>
 }
 
+<!-- Modal: AI Transcribe Audio (TinyASR + Optional Gemini Auto-Translate) -->
+@if (_showAiTranscribeModal && _movie is not null)
+{
+    var selectedLangInfo = _tinyAsrLanguages.FirstOrDefault(l =>
+        l.Iso1Code.Equals(_aiTranscribeLangCode, StringComparison.OrdinalIgnoreCase));
+    var transcribeOutputLabel = LanguageCodes.FormatAiTrackLabel(_aiTranscribeLangCode);
+    var hasGeminiKey = !string.IsNullOrWhiteSpace(_settings.GeminiApiKey);
+
+    <div class="modal-backdrop" @onclick="CloseAiTranscribeModal">
+        <div class="modal-card" style="max-width: 720px;" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <h3>
+                    <Icon Name="sparkles" Size="18" />
+                    <span>AI Transcribe Movie Audio (TinyASR)</span>
+                </h3>
+                <button class="btn btn-secondary btn-sm" aria-label="Close dialog" @onclick="CloseAiTranscribeModal">
+                    <Icon Name="x" Size="14" />
+                </button>
+            </div>
+            <div class="modal-body">
+                @if (!string.IsNullOrWhiteSpace(_aiModalError))
+                {
+                    <div class="alert alert-danger" style="margin-bottom:0.85rem;">@_aiModalError</div>
+                }
+
+                <!-- Step 1: Audio Track & Language -->
+                <div class="ai-modal-section">
+                    <div class="ai-modal-section-title">
+                        <span><Icon Name="mic" Size="14" /> 1. Source Audio Track &amp; Spoken Language</span>
+                        <span class="tag tag-ai">Output: @transcribeOutputLabel</span>
+                    </div>
+
+                    <div class="settings-grid" style="margin-bottom:0.65rem;">
+                        <div class="form-field" style="margin-bottom:0;">
+                            <label>Audio Track to Transcribe</label>
+                            <select class="select" value="@_aiTranscribeAudioIndex" @onchange="OnAiTranscribeAudioChanged">
+                                @for (var ai = 0; ai < _movie.AudioTracks.Count; ai++)
+                                {
+                                    var audio = _movie.AudioTracks[ai];
+                                    <option value="@ai">
+                                        #@audio.StreamIndex [@audio.LanguageCode.ToUpperInvariant()] @audio.LanguageName · @audio.Codec.ToUpperInvariant() @(audio.ChannelLayout ?? $"{audio.Channels}ch")@(audio.IsDefault ? " (Default)" : "")
+                                    </option>
+                                }
+                            </select>
+                        </div>
+
+                        <div class="form-field" style="margin-bottom:0;">
+                            <label>Spoken Language in Selected Track</label>
+                            <select class="select" @bind="_aiTranscribeLangCode">
+                                @foreach (var lang in _tinyAsrLanguages)
+                                {
+                                    <option value="@lang.Iso1Code">
+                                        @lang.DisplayName (@lang.Iso1Code.ToUpperInvariant()) @(lang.IsCachedLocally ? "✓ Cached" : $"· ~{lang.ApproxSizeBytes / 1_048_576.0:0} MB")
+                                    </option>
+                                }
+                            </select>
+                        </div>
+                    </div>
+
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:0.65rem; flex-wrap:wrap;">
+                        @if (selectedLangInfo is not null)
+                        {
+                            <div style="font-size:0.78rem; color:var(--text-secondary);">
+                                TinyASR Pack: <code>@(selectedLangInfo.PackName).tzf.gz</code>
+                                @if (selectedLangInfo.IsCachedLocally)
+                                {
+                                    <span class="tag tag-ok" style="margin-left:0.35rem;">Cached Locally</span>
+                                }
+                                else
+                                {
+                                    <span class="tag tag-info" style="margin-left:0.35rem;">Auto-downloads (~@((selectedLangInfo.ApproxSizeBytes / 1_048_576.0).ToString("0.0")) MB)</span>
+                                }
+                            </div>
+                        }
+
+                        <label class="checkbox-row" style="font-size:0.8rem;">
+                            <input type="checkbox" @bind="_aiTranscribeUseBeamSearch" />
+                            <span>High-accuracy Beam Search (recommended)</span>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Step 2: Optional Auto-Translation with Gemini -->
+                <div class="ai-modal-section">
+                    <div class="ai-modal-section-title">
+                        <span><Icon Name="globe" Size="14" /> 2. Optional: Auto-Translate After Transcription</span>
+                        <span class="tag tag-ai-translate">@(string.IsNullOrWhiteSpace(_settings.GeminiModel) ? "gemini-3.5-flash" : _settings.GeminiModel)</span>
+                    </div>
+
+                    @if (!hasGeminiKey)
+                    {
+                        <div class="alert alert-warning" style="margin-bottom:0.5rem;">
+                            To auto-translate transcribed subtitles with Gemini Flash, add your <strong>Gemini API Key</strong> in
+                            <a href="/settings" style="text-decoration:underline; font-weight:600;">Settings &rarr; AI Subtitles</a>.
+                            Local TinyASR transcription works offline without an API key.
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="form-hint" style="margin-bottom:0.45rem;">
+                            Select one or more target languages to automatically translate after transcription completes. You can add any language even if it already exists in the movie — tracks are saved with the <code>XX-AI</code> pattern.
+                        </div>
+
+                        <div class="ai-lang-grid">
+                            @foreach (var langCode in GetSelectableTranslationLanguageCodes(_aiTranscribeLangCode))
+                            {
+                                var isPicked = _aiAutoTranslateTargets.Contains(langCode);
+                                var existsInMovie = _movie.SubtitleTracks.Any(s => s.LanguageCode.Equals(langCode, StringComparison.OrdinalIgnoreCase));
+                                <button type="button"
+                                        class="ai-lang-pill @(isPicked ? "selected" : "")"
+                                        @onclick="() => ToggleAutoTranslateTarget(langCode)">
+                                    <span class="ai-lang-code">@LanguageCodes.FormatAiTrackLabel(langCode)</span>
+                                    <span>@LanguageCodes.GetDisplayName(langCode)</span>
+                                    @if (existsInMovie)
+                                    {
+                                        <span style="font-size:0.7rem; color:var(--text-muted);">(+new)</span>
+                                    }
+                                </button>
+                            }
+                        </div>
+
+                        <div style="display:flex; gap:0.5rem; align-items:center; margin-top:0.65rem; flex-wrap:wrap;">
+                            <select class="select" style="font-size:0.8rem; padding:0.32rem 0.55rem;" @bind="_aiTranscribeExtraLang">
+                                <option value="">+ Add another target language...</option>
+                                @foreach (var def in LanguageCodes.All.Where(d =>
+                                    !d.Iso1.Equals(_aiTranscribeLangCode, StringComparison.OrdinalIgnoreCase) &&
+                                    !_aiAutoTranslateTargets.Contains(d.Iso1)))
+                                {
+                                    <option value="@def.Iso1">@def.Name (@LanguageCodes.FormatAiTrackLabel(def.Iso1))</option>
+                                }
+                            </select>
+                            <button type="button"
+                                    class="btn btn-secondary btn-sm"
+                                    disabled="@string.IsNullOrWhiteSpace(_aiTranscribeExtraLang)"
+                                    @onclick="AddExtraAutoTranslateLanguage">
+                                <Icon Name="plus" Size="13" />
+                                <span>Add</span>
+                            </button>
+                        </div>
+                    }
+                </div>
+
+                <!-- Smart Cinema Segmentation Spec Banner -->
+                <div class="ai-spec-strip">
+                    <Icon Name="clapperboard" Size="14" />
+                    <strong>Smart Cinema Segmentation:</strong>
+                    <span class="tag tag-info">42 chars/line</span>
+                    <span class="tag tag-info">Max 2 lines</span>
+                    <span class="tag tag-ok">1.0–6.0s duration</span>
+                    <span class="tag tag-neutral">Punctuation &amp; natural pauses</span>
+                </div>
+            </div>
+
+            <div class="ai-modal-footer">
+                <div style="font-size:0.78rem; color:var(--text-secondary);">
+                    Will create:
+                    <span class="tag tag-ai">@transcribeOutputLabel</span>
+                    @foreach (var t in _aiAutoTranslateTargets.OrderBy(x => x))
+                    {
+                        <span class="tag tag-ai-translate" style="margin-left:0.25rem;">@LanguageCodes.FormatAiTrackLabel(t)</span>
+                    }
+                </div>
+                <div style="display:flex; gap:0.5rem;">
+                    <button type="button" class="btn btn-secondary" @onclick="CloseAiTranscribeModal">Cancel</button>
+                    <button type="button" class="btn btn-ai" @onclick="StartAiTranscribeAsync">
+                        <Icon Name="sparkles" Size="15" />
+                        <span>@(_aiAutoTranslateTargets.Count > 0 ? $"Transcribe & Translate (+{_aiAutoTranslateTargets.Count})" : "Start AI Transcription")</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+<!-- Modal: AI Translate Subtitle Track (Gemini 3.5 Flash) -->
+@if (_showAiTranslateModal && _movie is not null && _aiTranslateSourceTrack is not null)
+{
+    var hasGeminiKey = !string.IsNullOrWhiteSpace(_settings.GeminiApiKey);
+    var activeModel = string.IsNullOrWhiteSpace(_settings.GeminiModel) ? "gemini-3.5-flash" : _settings.GeminiModel;
+
+    <div class="modal-backdrop" @onclick="CloseAiTranslateModal">
+        <div class="modal-card" style="max-width: 680px;" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <h3>
+                    <Icon Name="globe" Size="18" />
+                    <span>AI Translate Subtitle (@activeModel)</span>
+                </h3>
+                <button class="btn btn-secondary btn-sm" aria-label="Close dialog" @onclick="CloseAiTranslateModal">
+                    <Icon Name="x" Size="14" />
+                </button>
+            </div>
+            <div class="modal-body">
+                @if (!string.IsNullOrWhiteSpace(_aiModalError))
+                {
+                    <div class="alert alert-danger" style="margin-bottom:0.85rem;">@_aiModalError</div>
+                }
+
+                @if (!hasGeminiKey)
+                {
+                    <div class="alert alert-warning" style="margin-bottom:0.85rem;">
+                        <strong>Gemini API Key required.</strong> Save your Google Gemini API key in
+                        <a href="/settings" style="text-decoration:underline; font-weight:600;">Settings &rarr; AI Subtitles</a>
+                        before running AI translation.
+                    </div>
+                }
+
+                <div class="ai-modal-section">
+                    <div class="ai-modal-section-title">
+                        <span>Source Subtitle Track</span>
+                        <span class="tag tag-info">@_aiTranslateSourceTrack.LanguageCode.ToUpperInvariant() · @_aiTranslateSourceTrack.LanguageName</span>
+                    </div>
+                    <div style="font-size:0.86rem; font-weight:600; color:var(--text-primary);">
+                        @(_aiTranslateSourceTrack.SourceType == SubtitleSourceType.Embedded
+                            ? $"Embedded #{_aiTranslateSourceTrack.StreamIndex} — {_aiTranslateSourceTrack.Title ?? _aiTranslateSourceTrack.LanguageName}"
+                            : Path.GetFileName(_aiTranslateSourceTrack.ExternalFilePath ?? _aiTranslateSourceTrack.Title ?? "subtitle.srt"))
+                    </div>
+                    <div class="form-hint" style="margin-top:0.2rem;">
+                        Context-aware batched translation preserving exact timestamps, dialogue dashes, and Smart Cinema formatting (42 chars/line, max 2 lines).
+                    </div>
+                </div>
+
+                <div class="ai-modal-section">
+                    <div class="ai-modal-section-title">
+                        <span>Target Languages (Main Settings Languages &amp; Any Language)</span>
+                        <span class="tag tag-ai-translate">@_aiTranslateTargets.Count selected</span>
+                    </div>
+
+                    <div class="form-hint" style="margin-bottom:0.45rem;">
+                        Choose any language(s) below — even if the movie already has a subtitle in that language. Each translated track is saved with the <code>XX-AI</code> pattern (e.g. <code>AR-AI</code>, <code>EN-AI</code>).
+                    </div>
+
+                    <div class="ai-lang-grid">
+                        @foreach (var langCode in GetSelectableTranslationLanguageCodes(_aiTranslateSourceTrack.LanguageCode, _aiTranslateTargets))
+                        {
+                            var isPicked = _aiTranslateTargets.Contains(langCode);
+                            var existsInMovie = _movie.SubtitleTracks.Any(s => s.LanguageCode.Equals(langCode, StringComparison.OrdinalIgnoreCase));
+                            <button type="button"
+                                    class="ai-lang-pill @(isPicked ? "selected" : "")"
+                                    @onclick="() => ToggleTranslateTarget(langCode)">
+                                <span class="ai-lang-code">@LanguageCodes.FormatAiTrackLabel(langCode)</span>
+                                <span>@LanguageCodes.GetDisplayName(langCode)</span>
+                                @if (existsInMovie)
+                                {
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">(+new)</span>
+                                }
+                            </button>
+                        }
+                    </div>
+
+                    <div style="display:flex; gap:0.5rem; align-items:center; margin-top:0.7rem; flex-wrap:wrap;">
+                        <select class="select" style="font-size:0.8rem; padding:0.32rem 0.55rem;" @bind="_aiTranslateExtraLang">
+                            <option value="">+ Add any other language...</option>
+                            @foreach (var def in LanguageCodes.All.Where(d => !_aiTranslateTargets.Contains(d.Iso1)))
+                            {
+                                <option value="@def.Iso1">@def.Name (@LanguageCodes.FormatAiTrackLabel(def.Iso1))</option>
+                            }
+                        </select>
+                        <button type="button"
+                                class="btn btn-secondary btn-sm"
+                                disabled="@string.IsNullOrWhiteSpace(_aiTranslateExtraLang)"
+                                @onclick="AddExtraTranslateLanguage">
+                            <Icon Name="plus" Size="13" />
+                            <span>Add Language</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="ai-spec-strip">
+                    <Icon Name="clapperboard" Size="14" />
+                    <strong>Quality Pipeline:</strong>
+                    <span class="tag tag-ai-translate">@activeModel</span>
+                    <span class="tag tag-info">42 chars/line · Max 2 lines</span>
+                    <span class="tag tag-ok">Sliding context window</span>
+                </div>
+            </div>
+
+            <div class="ai-modal-footer">
+                <div style="font-size:0.78rem; color:var(--text-secondary);">
+                    @if (_aiTranslateTargets.Count == 0)
+                    {
+                        <span>Select at least one target language.</span>
+                    }
+                    else
+                    {
+                        <span>Will create:</span>
+                        @foreach (var t in _aiTranslateTargets.OrderBy(x => x))
+                        {
+                            <span class="tag tag-ai-translate" style="margin-left:0.25rem;">@LanguageCodes.FormatAiTrackLabel(t)</span>
+                        }
+                    }
+                </div>
+                <div style="display:flex; gap:0.5rem;">
+                    <button type="button" class="btn btn-secondary" @onclick="CloseAiTranslateModal">Cancel</button>
+                    <button type="button"
+                            class="btn btn-ai"
+                            disabled="@(!hasGeminiKey || _aiTranslateTargets.Count == 0)"
+                            @onclick="StartAiTranslateAsync">
+                        <Icon Name="sparkles" Size="15" />
+                        <span>Translate (@_aiTranslateTargets.Count)</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
 <!-- Modal: TMDB Poster Search & Manual Override -->
 @if (_showPosterModal)
 {
@@ -936,9 +1340,26 @@ else
     private string? _subModalError;
     private List<SubtitleSearchResult> _subCandidates = [];
 
-    // Inline progress bar under Subtitle Tracks
-    private JobProgressUpdate? _subtitleProgressJob;
-    private bool _showSubtitleProgress;
+    // Inline progress cards under Subtitle Tracks (supports concurrent queued Transcription + Translation + Fetch + Sync)
+    private readonly List<JobProgressUpdate> _movieSubtitleJobs = [];
+    private readonly HashSet<Guid> _dismissedSubtitleJobIds = [];
+    private System.Threading.Timer? _elapsedTicker;
+    private bool _disposed;
+
+    // AI Transcribe / Translate Modal state
+    private bool _showAiTranscribeModal;
+    private int _aiTranscribeAudioIndex;
+    private string _aiTranscribeLangCode = "en";
+    private bool _aiTranscribeUseBeamSearch = true;
+    private readonly HashSet<string> _aiAutoTranslateTargets = new(StringComparer.OrdinalIgnoreCase);
+    private string _aiTranscribeExtraLang = string.Empty;
+    private List<TinyAsrLanguageOption> _tinyAsrLanguages = [];
+
+    private bool _showAiTranslateModal;
+    private MovieSubtitleTrack? _aiTranslateSourceTrack;
+    private readonly HashSet<string> _aiTranslateTargets = new(StringComparer.OrdinalIgnoreCase);
+    private string _aiTranslateExtraLang = string.Empty;
+    private string? _aiModalError;
 
     // Poster modal state
     private bool _showPosterModal;
@@ -954,19 +1375,20 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        var activeSubJob = JobQueue.GetRecentJobs()
-            .FirstOrDefault(j =>
-                j.MovieId == Id &&
-                j.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch &&
-                j.Status is BackgroundJobStatus.Running or BackgroundJobStatus.Queued);
-        if (activeSubJob is not null)
+        RefreshMovieSubtitleJobsFromQueue();
+        if (_movieSubtitleJobs.Any(j => j.Status is BackgroundJobStatus.Running or BackgroundJobStatus.Queued &&
+                                        j.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch))
         {
-            _subtitleProgressJob = activeSubJob;
-            _showSubtitleProgress = true;
             _busy = true;
         }
 
         ProgressNotifier.OnProgress += HandleJobProgress;
+        _elapsedTicker = new System.Threading.Timer(_ =>
+        {
+            if (_disposed || !_movieSubtitleJobs.Any(j => j.Status == BackgroundJobStatus.Running))
+                return;
+            _ = InvokeAsync(StateHasChanged);
+        }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
         await LoadMovieAsync();
     }
 
@@ -1020,21 +1442,24 @@ else
     {
         if (update.MovieId != Id) return;
 
-        if (update.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch)
+        var isSubtitleOrAiJob = IsSubtitleOrAiJob(update.JobType);
+        if (isSubtitleOrAiJob)
         {
-            _subtitleProgressJob = update;
-            _showSubtitleProgress = true;
+            UpsertMovieSubtitleJob(update);
         }
 
         if (update.Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
         {
-            _busy = false;
+            if (update.JobType is not (BackgroundJobType.AiTranscribe or BackgroundJobType.AiTranslate))
+            {
+                _busy = false;
+            }
             _statusMessage = update.Message;
             _statusError = update.Status == BackgroundJobStatus.Failed;
 
             _ = InvokeAsync(async () =>
             {
-                await LoadMovieAsync(reloadPlayerTrack: update.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch or BackgroundJobType.MkvCompile);
+                await LoadMovieAsync(reloadPlayerTrack: isSubtitleOrAiJob || update.JobType == BackgroundJobType.MkvCompile);
                 if (update.JobType == BackgroundJobType.MkvCompile && _movie is not null)
                 {
                     try
@@ -1050,7 +1475,7 @@ else
                 StateHasChanged();
             });
         }
-        else if (update.JobType is BackgroundJobType.SubtitleSync or BackgroundJobType.SubtitleFetch)
+        else if (isSubtitleOrAiJob)
         {
             _ = InvokeAsync(StateHasChanged);
         }
@@ -1127,7 +1552,9 @@ else
                 EmbeddedStreamIndex: null,
                 ExternalFilePath: s.ExternalFilePath,
                 LanguageCode: s.LanguageCode,
-                TrackName: s.LanguageName,
+                TrackName: s.SourceType is SubtitleSourceType.AiTranscribed or SubtitleSourceType.AiTranslated && !string.IsNullOrWhiteSpace(s.Title)
+                    ? s.Title
+                    : s.LanguageName,
                 IsDefault: s.IsDefault,
                 IsForced: s.IsForced))
             .ToList();
@@ -1310,7 +1737,7 @@ else
         _searchingSubs = true;
 
         var actionVerb = replaceTrackId is not null ? "Swapping" : "Searching";
-        _subtitleProgressJob = new JobProgressUpdate(
+        UpsertMovieSubtitleJob(new JobProgressUpdate(
             Guid.Empty,
             BackgroundJobType.SubtitleFetch,
             BackgroundJobStatus.Running,
@@ -1318,39 +1745,37 @@ else
             $"{actionVerb} {languageCode.ToUpperInvariant()} — {_movie?.Title}",
             "Searching enabled subtitle providers...",
             25,
-            DateTime.UtcNow);
-        _showSubtitleProgress = true;
+            DateTime.UtcNow));
         StateHasChanged();
 
         try
         {
             var found = await SubtitleWorkflow.SearchProvidersAsync(Id, languageCode);
             _subCandidates = found.ToList();
-            if (_subtitleProgressJob?.JobId == Guid.Empty)
-            {
-                _subtitleProgressJob = _subtitleProgressJob with
-                {
-                    Message = _subCandidates.Count > 0
-                        ? $"Found {_subCandidates.Count} candidate(s) — select one to {(replaceTrackId is not null ? "swap" : "download")}."
-                        : "No matching subtitles found from enabled providers.",
-                    ProgressPercent = 50,
-                    TimestampUtc = DateTime.UtcNow
-                };
-            }
+            UpsertMovieSubtitleJob(new JobProgressUpdate(
+                Guid.Empty,
+                BackgroundJobType.SubtitleFetch,
+                BackgroundJobStatus.Running,
+                Id,
+                $"{actionVerb} {languageCode.ToUpperInvariant()} — {_movie?.Title}",
+                _subCandidates.Count > 0
+                    ? $"Found {_subCandidates.Count} candidate(s) — select one to {(replaceTrackId is not null ? "swap" : "download")}."
+                    : "No matching subtitles found from enabled providers.",
+                50,
+                DateTime.UtcNow));
         }
         catch (Exception ex)
         {
             _subModalError = ex.Message;
-            if (_subtitleProgressJob?.JobId == Guid.Empty)
-            {
-                _subtitleProgressJob = _subtitleProgressJob with
-                {
-                    Status = BackgroundJobStatus.Failed,
-                    Message = $"Search failed: {ex.Message}",
-                    ProgressPercent = 100,
-                    TimestampUtc = DateTime.UtcNow
-                };
-            }
+            UpsertMovieSubtitleJob(new JobProgressUpdate(
+                Guid.Empty,
+                BackgroundJobType.SubtitleFetch,
+                BackgroundJobStatus.Failed,
+                Id,
+                $"{actionVerb} {languageCode.ToUpperInvariant()} — {_movie?.Title}",
+                $"Search failed: {ex.Message}",
+                100,
+                DateTime.UtcNow));
         }
         finally
         {
@@ -1364,7 +1789,7 @@ else
         var verb = isSwap ? "Swapping" : "Downloading";
         _downloadingSub = true;
         _subModalError = null;
-        _subtitleProgressJob = new JobProgressUpdate(
+        UpsertMovieSubtitleJob(new JobProgressUpdate(
             Guid.Empty,
             BackgroundJobType.SubtitleFetch,
             BackgroundJobStatus.Running,
@@ -1372,8 +1797,7 @@ else
             $"{verb} {_subSearchLang.ToUpperInvariant()} — {_movie?.Title}",
             $"Downloading from {candidate.ProviderDisplayName} and converting to UTF-8...",
             75,
-            DateTime.UtcNow);
-        _showSubtitleProgress = true;
+            DateTime.UtcNow));
         StateHasChanged();
 
         try
@@ -1388,7 +1812,7 @@ else
                 : $"Downloaded {track.LanguageName} subtitle from {candidate.ProviderDisplayName} (converted to UTF-8).";
             _statusMessage = doneMsg;
             _statusError = false;
-            _subtitleProgressJob = new JobProgressUpdate(
+            UpsertMovieSubtitleJob(new JobProgressUpdate(
                 Guid.Empty,
                 BackgroundJobType.SubtitleFetch,
                 BackgroundJobStatus.Completed,
@@ -1396,13 +1820,12 @@ else
                 $"{(isSwap ? "Swapped" : "Downloaded")} {track.LanguageCode.ToUpperInvariant()} — {_movie?.Title}",
                 doneMsg,
                 100,
-                DateTime.UtcNow);
-            _showSubtitleProgress = true;
+                DateTime.UtcNow));
         }
         catch (Exception ex)
         {
             _subModalError = $"Download failed: {ex.Message}";
-            _subtitleProgressJob = new JobProgressUpdate(
+            UpsertMovieSubtitleJob(new JobProgressUpdate(
                 Guid.Empty,
                 BackgroundJobType.SubtitleFetch,
                 BackgroundJobStatus.Failed,
@@ -1410,8 +1833,7 @@ else
                 $"{verb} {_subSearchLang.ToUpperInvariant()} — {_movie?.Title}",
                 $"Download failed: {ex.Message}",
                 100,
-                DateTime.UtcNow);
-            _showSubtitleProgress = true;
+                DateTime.UtcNow));
         }
         finally
         {
@@ -1422,11 +1844,320 @@ else
     private void CloseSubModal()
     {
         _showSubModal = false;
-        if (_subtitleProgressJob is { JobId: var jid, Status: BackgroundJobStatus.Running } && jid == Guid.Empty && !_downloadingSub)
+        if (!_downloadingSub)
         {
-            _showSubtitleProgress = false;
+            _movieSubtitleJobs.RemoveAll(j => j.JobId == Guid.Empty && j.Status == BackgroundJobStatus.Running);
         }
     }
+
+    // =========================================================================
+    // AI Subtitles Studio (TinyASR Local Transcription + Gemini Translation)
+    // =========================================================================
+    private void OpenAiTranscribeModal(int? audioTrackIndex)
+    {
+        if (_movie is null || _movie.AudioTracks.Count == 0) return;
+
+        _tinyAsrLanguages = SubtitleAiService.GetSupportedTranscriptionLanguages().ToList();
+        _aiModalError = null;
+        _aiAutoTranslateTargets.Clear();
+        _aiTranscribeExtraLang = string.Empty;
+        _aiTranscribeUseBeamSearch = true;
+
+        var defaultIdx = audioTrackIndex ?? _movie.AudioTracks.FindIndex(a => a.IsDefault);
+        _aiTranscribeAudioIndex = Math.Clamp(defaultIdx >= 0 ? defaultIdx : 0, 0, _movie.AudioTracks.Count - 1);
+
+        SyncAiTranscribeLanguageFromAudio(_aiTranscribeAudioIndex);
+        _showAiTranscribeModal = true;
+    }
+
+    private void OnAiTranscribeAudioChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var idx) && _movie is not null)
+        {
+            _aiTranscribeAudioIndex = Math.Clamp(idx, 0, Math.Max(0, _movie.AudioTracks.Count - 1));
+            SyncAiTranscribeLanguageFromAudio(_aiTranscribeAudioIndex);
+        }
+    }
+
+    private void SyncAiTranscribeLanguageFromAudio(int audioIndex)
+    {
+        if (_movie is null || audioIndex < 0 || audioIndex >= _movie.AudioTracks.Count)
+            return;
+
+        var audioLang = LanguageCodes.NormalizeToIso1(_movie.AudioTracks[audioIndex].LanguageCode);
+        if (_tinyAsrLanguages.Any(l => l.Iso1Code.Equals(audioLang, StringComparison.OrdinalIgnoreCase)))
+        {
+            _aiTranscribeLangCode = audioLang;
+        }
+        else if (string.IsNullOrWhiteSpace(_aiTranscribeLangCode) ||
+                 !_tinyAsrLanguages.Any(l => l.Iso1Code.Equals(_aiTranscribeLangCode, StringComparison.OrdinalIgnoreCase)))
+        {
+            _aiTranscribeLangCode = "en";
+        }
+    }
+
+    private void ToggleAutoTranslateTarget(string langCode)
+    {
+        if (!_aiAutoTranslateTargets.Add(langCode))
+            _aiAutoTranslateTargets.Remove(langCode);
+    }
+
+    private void AddExtraAutoTranslateLanguage()
+    {
+        if (string.IsNullOrWhiteSpace(_aiTranscribeExtraLang)) return;
+        _aiAutoTranslateTargets.Add(LanguageCodes.NormalizeToIso1(_aiTranscribeExtraLang));
+        _aiTranscribeExtraLang = string.Empty;
+    }
+
+    private void CloseAiTranscribeModal() => _showAiTranscribeModal = false;
+
+    private async Task StartAiTranscribeAsync()
+    {
+        if (_movie is null || _movie.AudioTracks.Count == 0) return;
+
+        _aiModalError = null;
+        var audioIdx = Math.Clamp(_aiTranscribeAudioIndex, 0, _movie.AudioTracks.Count - 1);
+        var audio = _movie.AudioTracks[audioIdx];
+        var lang = LanguageCodes.NormalizeToIso1(_aiTranscribeLangCode);
+        var aiLabel = LanguageCodes.FormatAiTrackLabel(lang);
+
+        var autoTranslateList = !string.IsNullOrWhiteSpace(_settings.GeminiApiKey)
+            ? _aiAutoTranslateTargets.ToList()
+            : [];
+
+        var req = new AiTranscribeRequest(
+            MovieId: _movie.Id,
+            AudioTrackIndex: audioIdx,
+            AudioLanguageCode: lang,
+            AutoTranslateTargetLanguages: autoTranslateList,
+            UseBeamSearch: _aiTranscribeUseBeamSearch);
+
+        _showAiTranscribeModal = false;
+        _statusMessage = null;
+
+        await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+            Guid.NewGuid(),
+            BackgroundJobType.AiTranscribe,
+            $"AI Transcribe ({aiLabel}, Audio #{audio.StreamIndex}) — {_movie.Title}",
+            MovieId: _movie.Id,
+            AiTranscribeRequest: req));
+    }
+
+    private void OpenAiTranslateModal(MovieSubtitleTrack sourceTrack)
+    {
+        if (_movie is null) return;
+
+        _aiTranslateSourceTrack = sourceTrack;
+        _aiTranslateTargets.Clear();
+        _aiTranslateExtraLang = string.Empty;
+        _aiModalError = null;
+
+        // Pre-select any missing required languages (different from source) as a helpful default
+        var missing = _movie.GetMissingLanguages(_requiredCodes)
+            .Where(c => !c.Equals(sourceTrack.LanguageCode, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        foreach (var m in missing)
+            _aiTranslateTargets.Add(m);
+
+        _showAiTranslateModal = true;
+    }
+
+    private void ToggleTranslateTarget(string langCode)
+    {
+        if (!_aiTranslateTargets.Add(langCode))
+            _aiTranslateTargets.Remove(langCode);
+    }
+
+    private void AddExtraTranslateLanguage()
+    {
+        if (string.IsNullOrWhiteSpace(_aiTranslateExtraLang)) return;
+        _aiTranslateTargets.Add(LanguageCodes.NormalizeToIso1(_aiTranslateExtraLang));
+        _aiTranslateExtraLang = string.Empty;
+    }
+
+    private void CloseAiTranslateModal() => _showAiTranslateModal = false;
+
+    private async Task StartAiTranslateAsync()
+    {
+        if (_movie is null || _aiTranslateSourceTrack is null) return;
+
+        if (string.IsNullOrWhiteSpace(_settings.GeminiApiKey))
+        {
+            _aiModalError = "Please configure your Gemini API key in Settings first.";
+            return;
+        }
+
+        if (_aiTranslateTargets.Count == 0)
+        {
+            _aiModalError = "Select at least one target language.";
+            return;
+        }
+
+        var targets = _aiTranslateTargets.ToList();
+        var sourceId = _aiTranslateSourceTrack.Id;
+        _showAiTranslateModal = false;
+        _statusMessage = null;
+
+        foreach (var targetLang in targets)
+        {
+            var aiLabel = LanguageCodes.FormatAiTrackLabel(targetLang);
+            await JobQueue.EnqueueAsync(new BackgroundJobRequest(
+                Guid.NewGuid(),
+                BackgroundJobType.AiTranslate,
+                $"AI Translate ({aiLabel}) — {_movie.Title}",
+                MovieId: _movie.Id,
+                SubtitleTrackId: sourceId,
+                AiTranslateRequest: new AiTranslateRequest(_movie.Id, sourceId, targetLang)));
+        }
+    }
+
+    private List<string> GetSelectableTranslationLanguageCodes(string? excludeSourceCode, IEnumerable<string>? extraPicked = null)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Start with the user's main required languages from Settings
+        foreach (var req in _requiredLanguages)
+        {
+            if (seen.Add(req.Code))
+                list.Add(req.Code);
+        }
+
+        // Also include any custom extra languages picked by the user in this modal
+        if (extraPicked is not null)
+        {
+            foreach (var code in extraPicked)
+            {
+                if (seen.Add(code))
+                    list.Add(code);
+            }
+        }
+        else
+        {
+            foreach (var code in _aiAutoTranslateTargets)
+            {
+                if (seen.Add(code))
+                    list.Add(code);
+            }
+        }
+
+        // Put languages different from source first, still allowing source language if explicitly added
+        return list
+            .Where(c => !string.Equals(c, excludeSourceCode, StringComparison.OrdinalIgnoreCase) ||
+                        (extraPicked is not null && extraPicked.Contains(c, StringComparer.OrdinalIgnoreCase)))
+            .ToList();
+    }
+
+    private void RefreshMovieSubtitleJobsFromQueue()
+    {
+        var active = JobQueue.GetRecentJobs()
+            .Where(j => j.MovieId == Id &&
+                        IsSubtitleOrAiJob(j.JobType) &&
+                        !_dismissedSubtitleJobIds.Contains(j.JobId) &&
+                        (j.Status is BackgroundJobStatus.Running or BackgroundJobStatus.Queued))
+            .ToList();
+
+        foreach (var job in active)
+            UpsertMovieSubtitleJob(job);
+    }
+
+    private void UpsertMovieSubtitleJob(JobProgressUpdate update)
+    {
+        if (update.JobId != Guid.Empty)
+            _dismissedSubtitleJobIds.Remove(update.JobId);
+
+        var idx = _movieSubtitleJobs.FindIndex(j => j.JobId == update.JobId);
+        if (idx >= 0)
+            _movieSubtitleJobs[idx] = update;
+        else
+            _movieSubtitleJobs.Insert(0, update);
+
+        // Keep running/queued on top, trim old finished notifications to at most 4
+        _movieSubtitleJobs.Sort((a, b) =>
+        {
+            int Rank(BackgroundJobStatus s) => s switch
+            {
+                BackgroundJobStatus.Running => 0,
+                BackgroundJobStatus.Queued => 1,
+                _ => 2
+            };
+            var cmp = Rank(a.Status).CompareTo(Rank(b.Status));
+            return cmp != 0 ? cmp : b.TimestampUtc.CompareTo(a.TimestampUtc);
+        });
+
+        while (_movieSubtitleJobs.Count > 5 &&
+               _movieSubtitleJobs[^1].Status is BackgroundJobStatus.Completed or BackgroundJobStatus.Failed or BackgroundJobStatus.Cancelled)
+        {
+            _movieSubtitleJobs.RemoveAt(_movieSubtitleJobs.Count - 1);
+        }
+    }
+
+    private void CancelSubtitleJob(Guid jobId)
+    {
+        JobQueue.TryCancelJob(jobId);
+    }
+
+    private void DismissSubtitleJob(Guid jobId)
+    {
+        if (jobId != Guid.Empty)
+            _dismissedSubtitleJobIds.Add(jobId);
+        _movieSubtitleJobs.RemoveAll(j => j.JobId == jobId);
+    }
+
+    private static bool IsSubtitleOrAiJob(BackgroundJobType type) =>
+        type is BackgroundJobType.SubtitleSync
+            or BackgroundJobType.SubtitleFetch
+            or BackgroundJobType.AiTranscribe
+            or BackgroundJobType.AiTranslate;
+
+    private static bool IsImageSubtitleCodec(string? codec) =>
+        !string.IsNullOrWhiteSpace(codec) &&
+        (codec.Contains("pgs", StringComparison.OrdinalIgnoreCase) ||
+         codec.Contains("vobsub", StringComparison.OrdinalIgnoreCase) ||
+         codec.Contains("dvd_subtitle", StringComparison.OrdinalIgnoreCase) ||
+         codec.Contains("dvb_subtitle", StringComparison.OrdinalIgnoreCase));
+
+    private static string FormatSubtitleJobType(BackgroundJobType type) => type switch
+    {
+        BackgroundJobType.AiTranscribe => "AI Transcribe",
+        BackgroundJobType.AiTranslate => "AI Translate",
+        BackgroundJobType.SubtitleSync => "Subtitle Sync",
+        BackgroundJobType.SubtitleFetch => "Subtitle Fetch",
+        _ => type.ToString()
+    };
+
+    private static string GetJobTypeBadgeClass(BackgroundJobType type) => type switch
+    {
+        BackgroundJobType.AiTranscribe => "tag-ai",
+        BackgroundJobType.AiTranslate => "tag-ai-translate",
+        _ => "tag-neutral"
+    };
+
+    private static string FormatJobElapsed(JobProgressUpdate job)
+    {
+        if (job.StartedAtUtc is null)
+            return "00:00";
+
+        var endUtc = job.Status == BackgroundJobStatus.Running
+            ? DateTime.UtcNow
+            : (job.CompletedAtUtc ?? job.TimestampUtc);
+
+        var elapsed = endUtc - job.StartedAtUtc.Value;
+        if (elapsed < TimeSpan.Zero)
+            elapsed = TimeSpan.Zero;
+
+        return elapsed.TotalHours >= 1
+            ? $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
+            : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+    }
+
+    private static string GetJobTypeIcon(BackgroundJobType type) => type switch
+    {
+        BackgroundJobType.AiTranscribe => "mic",
+        BackgroundJobType.AiTranslate => "globe",
+        BackgroundJobType.SubtitleSync => "wand",
+        _ => "download"
+    };
 
     // TMDB Poster Modal
     private async Task OpenPosterModalAsync()
@@ -1541,6 +2272,8 @@ else
 
     public void Dispose()
     {
+        _disposed = true;
+        _elapsedTicker?.Dispose();
         ProgressNotifier.OnProgress -= HandleJobProgress;
         _ = MediaStreamRegistry.ReleaseMovieStreamsAsync(Id);
     }

@@ -18,7 +18,9 @@ public enum SubtitleSourceType
 {
     Embedded = 0,
     ExternalLocal = 1,
-    Downloaded = 2
+    Downloaded = 2,
+    AiTranscribed = 3,
+    AiTranslated = 4
 }
 
 public enum SubtitleSyncState
@@ -38,7 +40,9 @@ public enum BackgroundJobType
     MkvCompile = 4,
     PosterFetch = 5,
     VideoTranscode = 6,
-    SceneCut = 7
+    SceneCut = 7,
+    AiTranscribe = 8,
+    AiTranslate = 9
 }
 
 public enum BackgroundJobStatus

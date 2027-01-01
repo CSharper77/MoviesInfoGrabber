@@ -39,11 +39,14 @@ public static class DependencyInjection
         services.AddScoped<ITmdbClient, TmdbClient>();
         services.AddScoped<ILibraryScanner, LibraryScannerService>();
 
-        // Subtitle providers
+        // Subtitle providers & AI transcription / translation
         services.AddScoped<ISubtitleProvider, OpenSubtitlesProvider>();
         services.AddScoped<ISubtitleProvider, SubDlProvider>();
         services.AddScoped<ISubtitleProvider, SubSourceProvider>();
         services.AddScoped<ISubtitleWorkflowService, SubtitleWorkflowService>();
+        services.AddScoped<TinyAsrTranscriptionService>();
+        services.AddScoped<GeminiSubtitleTranslator>();
+        services.AddScoped<ISubtitleAiService, SubtitleAiService>();
 
         // Sync engines
         services.AddScoped<ISubtitleSyncEngine, AlassSyncEngine>();

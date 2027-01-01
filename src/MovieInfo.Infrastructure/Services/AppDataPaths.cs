@@ -9,6 +9,7 @@ public class AppDataPaths
     public string TempDirectory { get; }
     public string ClipsDirectory { get; }
     public string FontsDirectory { get; }
+    public string ModelsDirectory { get; }
 
     public AppDataPaths(IConfiguration configuration)
     {
@@ -21,12 +22,14 @@ public class AppDataPaths
         TempDirectory = Path.Combine(DataDirectory, "tmp");
         ClipsDirectory = Path.Combine(DataDirectory, "clips");
         FontsDirectory = Path.Combine(DataDirectory, "fonts");
+        ModelsDirectory = Path.Combine(DataDirectory, "models", "tinyasr");
 
         Directory.CreateDirectory(DataDirectory);
         Directory.CreateDirectory(PostersDirectory);
         Directory.CreateDirectory(TempDirectory);
         Directory.CreateDirectory(ClipsDirectory);
         Directory.CreateDirectory(FontsDirectory);
+        Directory.CreateDirectory(ModelsDirectory);
     }
 
     public string GetEmbeddedPosterPath(int movieId, string ext = ".jpg") =>
